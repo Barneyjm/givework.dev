@@ -3,6 +3,8 @@ import { closePool } from '../src/db.js';
 import {
   checkoutTask,
   getTargetProgress,
+  MAX_FACT_CHARS,
+  MAX_FACTS_PER_SUBMIT,
   mergeStateUpdate,
   submitResult,
 } from '../src/operations.js';
@@ -84,10 +86,30 @@ describe('mergeStateUpdate (pure)', () => {
     expect(out.state).toEqual({ a: 1 });
   });
 
-  it('replaces wholesale for a non-object update, as before', () => {
-    expect(mergeStateUpdate({ a: 1 }, 42).state).toBe(42);
-    expect(mergeStateUpdate({ a: 1 }, [1, 2]).state).toEqual([1, 2]);
-    expect(mergeStateUpdate({ a: 1 }, null).state).toBeNull();
+  // F4: this used to REPLACE the whole working set — `state_update: null` on
+  // one submit wiped what every earlier contributor had left there.
+  it('a non-object update changes nothing (it can never replace the working set)', () => {
+    for (const update of [42, [1, 2], null, 'NEXT: start over', true]) {
+      const out = mergeStateUpdate({ a: 1 }, update);
+      expect(out.state).toEqual({ a: 1 });
+      expect(out.facts).toEqual([]);
+      expect(out.retracted).toEqual([]);
+    }
+    // A target seeded with a bare cursor keeps it too.
+    expect(mergeStateUpdate(7, [1, 2]).state).toBe(7);
+  });
+
+  it('caps facts per submit and per-fact length', () => {
+    const many = Array.from({ length: MAX_FACTS_PER_SUBMIT + 15 }, (_, i) => `fact ${i}`);
+    const out = mergeStateUpdate({}, { facts: [...many] });
+    expect(out.facts).toHaveLength(MAX_FACTS_PER_SUBMIT);
+    expect(out.facts[0]).toBe('fact 0'); // the first N are the ones kept
+    const long = mergeStateUpdate(
+      {},
+      { facts: ['x'.repeat(MAX_FACT_CHARS + 300), { claim: 'ok' }] },
+    );
+    expect(long.facts[0]).toHaveLength(MAX_FACT_CHARS);
+    expect(long.facts[1]).toBe('ok');
   });
 
   it('tolerates a non-object existing state', () => {

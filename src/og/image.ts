@@ -8,9 +8,9 @@ import { initWasm, Resvg } from '@resvg/resvg-wasm';
 // Bundled by wrangler: .wasm -> WebAssembly.Module, .ttf -> ArrayBuffer (see
 // the `rules` in wrangler.toml).
 import resvgWasm from '@resvg/resvg-wasm/index_bg.wasm';
-import { getContributorProfile } from '../operations.js';
 import monoBold from './fonts/SpaceMono-Bold.ttf';
 import monoRegular from './fonts/SpaceMono-Regular.ttf';
+import { type OgCache, type OgCardStats, serveOgContributor } from './serve.js';
 
 // Bauhaus palette (matches the site design system).
 const PAPER = '#f4f1e6';
@@ -139,42 +139,34 @@ function buildSvg(
   );
 }
 
-/**
- * Handle GET /og/contributor/<handle>.png. Returns a rasterized branded card,
- * or null if the path doesn't match (so worker.ts falls through to the app).
- * A missing profile still renders (zeroed stats) so the crawler always gets an
- * image; only a malformed handle 404s.
- */
-export async function handleOgContributor(req: Request): Promise<Response | null> {
-  const url = new URL(req.url);
-  const m = url.pathname.match(/^\/og\/contributor\/([\w-]{1,39})\.png$/);
-  if (!m) return null;
-  const handle = m[1];
-
-  const [profile, avatar] = await Promise.all([
-    getContributorProfile(handle).catch(() => null),
-    fetchAvatar(handle),
-  ]);
-  const stats = {
-    contributions: profile?.totals.contributions ?? 0,
-    conjectures: profile?.totals.conjectures ?? 0,
-    computeCents: profile?.totals.compute_cents ?? 0,
-  };
-
+/** Rasterize the branded card for one contributor (avatar fetch + resvg). */
+async function renderCard(handle: string, stats: OgCardStats): Promise<Uint8Array> {
+  const avatar = await fetchAvatar(handle);
   await ensureWasm();
   const svg = buildSvg(handle, avatar, stats);
-  const png = new Resvg(svg, {
+  return new Resvg(svg, {
     fitTo: { mode: 'width', value: 1200 },
     font: { fontBuffers, loadSystemFonts: false, defaultFontFamily: 'Space Mono' },
   })
     .render()
     .asPng();
+}
 
-  return new Response(png, {
-    headers: {
-      'content-type': 'image/png',
-      // Long edge cache; the stats move slowly and a stale card is harmless.
-      'cache-control': 'public, max-age=3600, s-maxage=86400',
-    },
+/**
+ * Handle GET /og/contributor/<handle>.png. Returns a rasterized branded card,
+ * or null if the path doesn't match (so worker.ts falls through to the app).
+ * Only a contributor who exists gets a card — an unknown handle is a quick
+ * 404 — and a rendered card is kept in the edge cache; see src/og/serve.ts,
+ * which holds that logic so it can be tested without the wasm/font assets.
+ */
+export async function handleOgContributor(
+  req: Request,
+  ctx?: { waitUntil?(promise: Promise<unknown>): void },
+): Promise<Response | null> {
+  const cache = (globalThis as { caches?: { default?: OgCache } }).caches?.default;
+  return serveOgContributor(req, {
+    render: renderCard,
+    cache,
+    waitUntil: ctx?.waitUntil ? (p) => ctx.waitUntil?.(p) : undefined,
   });
 }

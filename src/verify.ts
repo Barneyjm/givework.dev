@@ -330,6 +330,12 @@ async function flipTargetStatus(
  * same keys in its result stays 'pending' for a human. (A malicious RUNNER
  * could still fabricate a chunk result; that is the work-unit rail's existing
  * trust level, and K-of-N replication is the v2 answer.)
+ *
+ * A well-formed `code` object alone does not make a spec platform-authored:
+ * chunk subtasks minted by a volunteer's decomposition proposal carry one too.
+ * runAutoVerification therefore also requires that the task was NOT minted by
+ * a proposal (tasks.decomposed_from IS NULL) before honoring the verdict — see
+ * the proof_checker branch there.
  */
 function isPinnedChunkSpec(spec: unknown): boolean {
   const code = (spec as { code?: unknown } | null | undefined)?.code as
@@ -405,6 +411,8 @@ interface TaskVerifyRow {
   /** The task's own spec — what it ASKED for, which some checks are relative to. */
   spec: unknown;
   checker: string | null;
+  /** The proposal contribution that minted this task, or null for a platform-authored one. */
+  decomposed_from: string | null;
 }
 
 /**
@@ -429,7 +437,8 @@ export async function runAutoVerification(
   binding?: SendEmailBinding,
 ): Promise<VerifyOutcome> {
   const { rows } = await query<TaskVerifyRow>(
-    `SELECT t.status, t.verify_via::text AS verify_via, t.target_id, t.result, t.spec, tg.checker
+    `SELECT t.status, t.verify_via::text AS verify_via, t.target_id, t.result, t.spec, tg.checker,
+            t.decomposed_from
        FROM tasks t
        JOIN targets tg ON tg.id = t.target_id
       WHERE t.id = $1`,
@@ -535,7 +544,15 @@ export async function runAutoVerification(
   }
 
   if (method === 'proof_checker') {
-    const machine = leanProofVerdict(row.result, row.spec);
+    // The lean4 verdict is reported by the submitting client and cannot be
+    // re-computed here, so it is honored only on tasks the PLATFORM authored
+    // (an admin / the intake publish — decomposed_from IS NULL). A task minted
+    // by a volunteer's decomposition proposal never auto-accepts on it, even
+    // if it carries verify_via 'proof_checker' from before proposals lost the
+    // ability to choose that method (validateDecomposition): otherwise one
+    // volunteer could mint a "machine-verified" chunk and another — or the
+    // same one — could claim its verdict. Such a submission is held 'pending'.
+    const machine = row.decomposed_from == null ? leanProofVerdict(row.result, row.spec) : null;
     if (machine?.passed) {
       const id = await recordVerification({
         taskId,
@@ -596,7 +613,7 @@ export async function runAutoVerification(
     detail: {
       reason:
         method === 'proof_checker'
-          ? 'no machine proof-check verdict on this submission (not a pinned lean4 chunk result); held for a human'
+          ? 'no machine proof-check verdict honored on this submission (not a platform-authored pinned lean4 chunk result); held for a human'
           : `${method} verification is not yet automated`,
     },
   });

@@ -24,7 +24,7 @@ export default {
     // the Node code paths that share app.ts.
     if (new URL(req.url).pathname.startsWith('/og/contributor/')) {
       const { handleOgContributor } = await import('./og/image.js');
-      const res = await handleOgContributor(req);
+      const res = await handleOgContributor(req, ctx as { waitUntil?(p: Promise<unknown>): void });
       if (res) return res;
     }
     return app.fetch(req, env as any, ctx as any);

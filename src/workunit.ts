@@ -1,5 +1,5 @@
 import { spawn } from 'node:child_process';
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { chmod, lstat, mkdtemp, readdir, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import type { ExecResult, ExecTask, Executor } from './executor.js';
@@ -27,8 +27,9 @@ const DEFAULT_TIMEOUT_MS = 6 * 60 * 60 * 1000;
 // already have. Every flag `podman run`/`rm` uses below is also valid on
 // `docker run`/`rm` (verified against this exact flag set: --rm, -i, --name,
 // --network=none, --memory, --cpus, --pids-limit, --read-only, --tmpfs, -v,
-// -w all exist, identically, on both CLIs) — so the resolved binary can be
-// substituted with no other change to the invocation.
+// -w all exist, identically, on both CLIs; so do the privilege-dropping flags
+// --cap-drop, --security-opt=no-new-privileges and --user) — so the resolved
+// binary can be substituted with no other change to the invocation.
 export type ContainerEngine = 'podman' | 'docker';
 const CONTAINER_ENGINES: readonly ContainerEngine[] = ['podman', 'docker'];
 export const CONTAINER_ENGINE_ENV = 'GIVEWORK_CONTAINER_ENGINE';
@@ -81,6 +82,14 @@ export interface ResolvedContainerEngine {
 interface RuntimeConfig {
   /** repo@sha256:... — never a mutable tag. */
   image: string;
+  /**
+   * The `--user` the contributed code runs as — numeric uid:gid, never root.
+   * Numeric so it does not depend on the image's /etc/passwd. Per-runtime
+   * because lean4's toolchain is installed under its image's own unprivileged
+   * account (uid 1000, home /home/lean) and elan cannot start under any other
+   * uid; the python and gcc images default to ROOT, so they get `nobody`.
+   */
+  user: string;
   /** The container-run trailing command (after the image arg) for this entrypoint. */
   command: (entrypoint: string) => string[];
   /**
@@ -209,15 +218,20 @@ function interpretLeanOutput(out: string, entrypoint: string): InterpretedOutput
   };
 }
 
+/** uid:gid `nobody` — for runtime images whose default user is root. */
+const SANDBOX_NOBODY = '65534:65534';
+
 const RUNTIMES: Record<string, RuntimeConfig> = {
   'python3-stdlib': {
     image:
       'docker.io/library/python@sha256:6d43704baacd1bfbe7c295d7f13079d5d8104ed33568873133f8fc69980419df', // python:3.12-alpine
+    user: SANDBOX_NOBODY,
     command: (entrypoint) => ['python3', entrypoint],
   },
   'c11-gcc': {
     image:
       'docker.io/library/gcc@sha256:15c73bc59ae88b3fd563ef2ec4a8743a8848a9f74362b6d116c4543c4844b6e0', // gcc:13.2.0
+    user: SANDBOX_NOBODY,
     // The source mount is read-only, so compile to the writable tmpfs at
     // /tmp, then run it — both in one podman invocation (the container, and
     // its /tmp, don't survive between separate `podman run` calls). No
@@ -241,6 +255,9 @@ const RUNTIMES: Record<string, RuntimeConfig> = {
     // podman flag set below before wiring in: green canary exits 0, a false
     // `by decide` theorem exits 1 with the diagnostic on stdout.
     image: LEAN4_IMAGE,
+    // The image's own unprivileged `lean` account (its default USER), pinned
+    // explicitly so an image override can never quietly run the check as root.
+    user: '1000:1000',
     // Single-file `lean` on the pinned entrypoint — the simplest contract that
     // expresses "this .lean file must compile". (`lake build` is the v2 shape,
     // once contributions grow multi-module and mathlib-backed.) The compiler's
@@ -314,6 +331,26 @@ export function extractWorkUnit(spec: unknown): WorkUnitSpec | null {
   if (typeof code.sha !== 'string' || !/^[0-9a-f]{40}$/.test(code.sha)) return null;
   if (!isSafeRelPath(code.entrypoint)) return null;
   return { repo: code.repo, sha: code.sha, entrypoint: code.entrypoint, input: code.input };
+}
+
+/**
+ * Make a checkout readable by ANY uid (`chmod -R a+rX`). mkdtemp creates the
+ * directory 0700 and git writes files under the volunteer's umask, but the
+ * sandbox runs the code as an unprivileged uid that is not the volunteer's —
+ * on Linux it could not otherwise open its own entrypoint (verified: rootless
+ * podman answers EACCES). Read and traverse only, never write: the mount is
+ * read-only as well. The contents are a public repository, so nothing private
+ * is exposed. Symlinks are skipped (chmod would follow them out of the tree).
+ */
+async function makeWorldReadable(target: string): Promise<void> {
+  const st = await lstat(target);
+  if (st.isDirectory()) {
+    await chmod(target, (st.mode & 0o7777) | 0o555);
+    for (const name of await readdir(target)) await makeWorldReadable(path.join(target, name));
+  } else if (st.isFile()) {
+    // `X`: executable for everyone only where it already was for someone.
+    await chmod(target, (st.mode & 0o7777) | 0o444 | (st.mode & 0o111 ? 0o111 : 0));
+  }
 }
 
 export interface ProcOpts {
@@ -415,10 +452,12 @@ export async function containerEngineStatusLine(run: RunProc = execProc): Promis
 }
 
 /**
- * Executes a work unit: fetch the pinned SHA from the allowlisted repo, run
- * the entrypoint in a container sandbox (no network, capped memory/pids,
- * read-only checkout), and parse its stdout as the task result. Refuses to
- * run without the sandbox — there is no unsandboxed fallback.
+ * Executes a work unit: fetch the pinned SHA from the allowlisted repo, check
+ * that the SHA is on the repo's default branch (i.e. a maintainer merged it),
+ * run the entrypoint in a container sandbox (no network, capped memory/pids,
+ * read-only checkout, non-root, no capabilities), and parse its stdout as the
+ * task result. Refuses to run without the sandbox — there is no unsandboxed
+ * fallback — and refuses code that was never merged.
  */
 export class WorkUnitExecutor implements Executor {
   private run: RunProc;
@@ -543,6 +582,31 @@ export class WorkUnitExecutor implements Executor {
       await this.run('git', ['fetch', '-q', '--depth', '1', 'origin', wu.sha], { cwd: dir });
       await this.run('git', ['checkout', '-q', 'FETCH_HEAD'], { cwd: dir });
 
+      // Merged code only (CODE_CONTRIB.md, principle 2). A full SHA in the
+      // allowlisted repo is NOT proof of a merge: GitHub serves any commit of
+      // the repo's fork network — an open pull request, a fork that never
+      // opened one — from the base repo's URL, so the fetch above succeeds
+      // for code no maintainer has looked at. The task spec is not proof
+      // either (chunk specs come from volunteers' decomposition proposals).
+      // So ask the repo itself: fetch the default branch (commits only — the
+      // check needs no file contents) and require the pinned SHA to be one of
+      // its ancestors. Anything else is refused before a container starts.
+      // A git too old for partial fetches (< 2.19) falls back to a full fetch
+      // of the branch; if that fails too, the error propagates and nothing runs.
+      await this.run('git', ['fetch', '-q', '--filter=tree:0', 'origin', 'HEAD'], {
+        cwd: dir,
+      }).catch(() => this.run('git', ['fetch', '-q', 'origin', 'HEAD'], { cwd: dir }));
+      try {
+        await this.run('git', ['merge-base', '--is-ancestor', wu.sha, 'FETCH_HEAD'], { cwd: dir });
+      } catch {
+        throw new Error(
+          `work-unit commit ${wu.sha} is not on the default branch of ${wu.repo} — only code a ` +
+            'maintainer has merged may run on a volunteer machine; refusing to execute it',
+        );
+      }
+      // The sandbox runs as an unprivileged uid that is not this user's.
+      await makeWorldReadable(dir);
+
       const { name: runtimeName, config: runtime } = await this.resolveRuntime(dir, wu.entrypoint);
       const rawUsage = (extra: Record<string, unknown> = {}) => ({
         workunit: true,
@@ -573,6 +637,11 @@ export class WorkUnitExecutor implements Executor {
             '--memory=1g',
             '--cpus=2',
             '--pids-limit=256',
+            // Contributed code gets no root, no capabilities and no way to
+            // regain either (setuid binaries are inert under no-new-privileges).
+            '--cap-drop=ALL',
+            '--security-opt=no-new-privileges',
+            `--user=${runtime.user}`,
             '--read-only',
             '--tmpfs',
             '/tmp',

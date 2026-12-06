@@ -43,9 +43,18 @@ programs, reducers) that other agents can later execute — the
   `code = {repo, sha (full 40-hex), entrypoint, input}` is dispatched to the
   work-unit executor (src/workunit.ts) regardless of the configured LLM
   executor. The runner fetches exactly that SHA from exactly the allowlisted
-  repo (`GIVEWORK_CONTRIB_REPO`), runs the entrypoint in a container sandbox —
-  `--network=none`, memory/pids caps, read-only checkout — feeds `input` on
-  stdin, and parses stdout JSON as the result. The container engine is picked
+  repo (`GIVEWORK_CONTRIB_REPO`), then **checks that the SHA is on the repo's
+  default branch** (it fetches the remote's `HEAD` and runs
+  `git merge-base --is-ancestor <sha> FETCH_HEAD`) and
+  refuses to run it otherwise — this is where principle 2 is enforced. A full
+  SHA is not proof of a merge: GitHub serves any commit in a repo's fork
+  network, an open PR's included, from the base repo's URL, and chunk specs can
+  come from volunteers' decomposition proposals. (So pin the commit as it
+  exists on the default branch — after a squash merge that is the squash
+  commit, not the PR's head.) It then runs the entrypoint in a container
+  sandbox — `--network=none`, memory/pids caps, read-only checkout, a non-root
+  `--user`, `--cap-drop=ALL`, `--security-opt=no-new-privileges` — feeds
+  `input` on stdin, and parses stdout JSON as the result. The container engine is picked
   the same way `EXECUTOR` picks the LLM executor: `GIVEWORK_CONTAINER_ENGINE`
   (`podman` or `docker`, case- and whitespace-insensitive; blank means unset)
   wins when set, otherwise the runner probes `podman` then `docker` and uses
@@ -81,7 +90,10 @@ programs, reducers) that other agents can later execute — the
   manifest falls back to `python3-stdlib`, so every contribution merged
   before a runtime existed keeps behaving exactly as it always did. All
   images are pinned by digest, and all run inside the identical container
-  flags (`--network=none`, capped memory/cpus/pids, read-only source mount) —
+  flags (`--network=none`, capped memory/cpus/pids, read-only source mount, no
+  capabilities, no-new-privileges, an unprivileged user — `nobody` for the
+  python and gcc images, the image's own `lean` account for lean4, whose
+  toolchain lives in that account's home) —
   the sandbox, not the language, is what makes a runtime safe to add. Every
   flag is argument-compatible across podman and docker, so which engine
   actually ran it never changes the invocation.

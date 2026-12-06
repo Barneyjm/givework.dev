@@ -1,0 +1,22 @@
+-- 017: Record whether an intake request's sender address was ever confirmed.
+--
+-- WHY. There are three ways a request arrives, and they prove very different
+-- things about `from_email`:
+--
+--   * inbound email   — the From domain passed DMARC and the sender is on a
+--                       verified organisation's allowlist (src/intake/email.ts);
+--   * admin entry     — an admin typed or replayed it (POST /admin/intake);
+--   * the public form — POST /submissions, where `from_email` is whatever the
+--                       visitor typed. Nothing confirms it.
+--
+-- Until now all three looked the same on the row, and the form's typed address
+-- was enough to attach the request to an existing organisation with that
+-- contact address — including a VERIFIED one — so anyone could file work under
+-- a partner's name. The form no longer attaches to verified organisations (see
+-- findOrCreateProvisionalTarget), and this column makes the difference visible
+-- to the admin reviewing the draft before it is published.
+--
+-- Default false: an existing row's provenance is unknown, and "unconfirmed" is
+-- the safe reading. Nothing is gated on this column; it is review context.
+ALTER TABLE intake_requests
+  ADD COLUMN sender_verified BOOLEAN NOT NULL DEFAULT false;

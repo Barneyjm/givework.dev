@@ -18,6 +18,15 @@ export interface ReceiveInput {
    * findApprovedTargetForSender), so allowlisted mail lands on the real org.
    */
   target_id?: string;
+  /**
+   * True only when `from_email` is known to belong to the sender: inbound mail
+   * that passed DMARC and the allowlist, or a request an admin entered. The
+   * public form leaves it false — its address is whatever the visitor typed —
+   * and an unconfirmed address never attaches a request to a VERIFIED
+   * organisation (see findOrCreateProvisionalTarget). Stored on the row
+   * (intake_requests.sender_verified) so the reviewing admin can see it.
+   */
+  sender_verified?: boolean;
 }
 
 // Consumer mailbox providers: a verified nonprofit whose contact is e.g.
@@ -100,11 +109,27 @@ export async function findApprovedTargetForSender(email: string): Promise<string
  * Find-or-create a provisional (unverified) nonprofit for an inbound sender, so
  * repeated emails from one address map to one org. Promotion to verified +
  * EIN check is later (intake never trusts the sender's identity).
+ *
+ * An UNCONFIRMED address (the public form: `senderVerified` false) may only be
+ * matched to an existing UNVERIFIED provisional target. It must never land on
+ * a verified organisation just because someone typed that organisation's
+ * contact address into a web form: the request would sit in the admin queue
+ * under the partner's name, and publishing it would file tasks (and deliver
+ * results) as that partner. Such a submission gets its own "Pending (…)"
+ * target instead, which reads as exactly what it is.
  */
-async function findOrCreateProvisionalTarget(client: Client, fromEmail: string): Promise<string> {
+async function findOrCreateProvisionalTarget(
+  client: Client,
+  fromEmail: string,
+  senderVerified: boolean,
+): Promise<string> {
   const existing = await client.query<{ id: string }>(
-    `SELECT id FROM targets WHERE contact_email = $1 ORDER BY created_at ASC LIMIT 1`,
-    [fromEmail],
+    // A confirmed sender prefers the verified organisation over a provisional
+    // row that an unconfirmed submission may have created under the same address.
+    `SELECT id FROM targets
+      WHERE contact_email = $1 AND ($2::boolean OR verified = false)
+      ORDER BY verified DESC, created_at ASC LIMIT 1`,
+    [fromEmail, senderVerified],
   );
   if (existing.rows[0]) return existing.rows[0].id;
 
@@ -130,12 +155,14 @@ export async function receiveIntake(input: ReceiveInput) {
   let targetId: string;
   try {
     ({ intakeId, targetId } = await withTransaction(async (client) => {
+      const senderVerified = input.sender_verified === true;
       const targetId =
-        input.target_id ?? (await findOrCreateProvisionalTarget(client, input.from_email));
+        input.target_id ??
+        (await findOrCreateProvisionalTarget(client, input.from_email, senderVerified));
       const ins = await client.query<{ id: string }>(
-        `INSERT INTO intake_requests (from_email, subject, raw_body, target_id, status)
-         VALUES ($1, $2, $3, $4, 'received') RETURNING id`,
-        [input.from_email, input.subject ?? null, input.body, targetId],
+        `INSERT INTO intake_requests (from_email, subject, raw_body, target_id, status, sender_verified)
+         VALUES ($1, $2, $3, $4, 'received', $5) RETURNING id`,
+        [input.from_email, input.subject ?? null, input.body, targetId, senderVerified],
       );
       const intakeId = ins.rows[0].id;
       for (const a of input.attachments ?? []) {
@@ -451,7 +478,9 @@ export async function listIntake(status?: string) {
     where = `WHERE status = $1`;
   }
   const { rows } = await query(
-    `SELECT id, from_email, subject, status, target_id, triaged_by, created_at,
+    // sender_verified: false means from_email is an unconfirmed, typed address
+    // (the public form) — see migration 017.
+    `SELECT id, from_email, subject, status, target_id, triaged_by, created_at, sender_verified,
             jsonb_array_length(COALESCE(proposed, '[]'::jsonb)) AS proposed_count
        FROM intake_requests ${where}
       ORDER BY created_at DESC LIMIT 50`,

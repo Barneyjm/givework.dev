@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { closePool, pool } from '../src/db.js';
-import { ingestInboundEmail, parseInboundEmail } from '../src/intake/email.js';
+import { ingestInboundEmail, parseInboundEmail, TRUSTED_AUTHSERV_ID } from '../src/intake/email.js';
 
 // Drive the inbound-email intake locally, end to end, against your DATABASE_URL
 // (point it at the podman test DB, never prod). This runs the SAME code path the
@@ -58,16 +58,20 @@ function assertLocalDb() {
 
 async function main() {
   assertLocalDb();
-  const raw = readRaw();
-  if (!raw.trim()) {
+  const message = readRaw();
+  if (!message.trim()) {
     console.error('No email provided. Pass a .eml path or pipe a raw message on stdin.');
     process.exit(1);
   }
 
-  // Cloudflare adds Authentication-Results in production; locally we synthesize a
-  // verdict so you can exercise both the pass and spoof paths.
+  // Cloudflare PREPENDS its Authentication-Results in production, and the gate
+  // trusts only that top-most header (authserv-id mx.cloudflare.net). Locally we
+  // synthesize the same thing — prepended to the raw message, exactly where
+  // Cloudflare puts it — so you can exercise both the pass and spoof paths even
+  // with a saved .eml that carries Authentication-Results headers of its own.
   const verdict = (arg('--dmarc') ?? 'pass').toLowerCase();
-  const authResults = `localhost; spf=${verdict}; dkim=${verdict}; dmarc=${verdict}`;
+  const authResults = `${TRUSTED_AUTHSERV_ID}; spf=${verdict}; dkim=${verdict}; dmarc=${verdict}`;
+  const raw = `Authentication-Results: ${authResults}\r\n${message}`;
 
   const parsed = await parseInboundEmail(raw);
   console.log('parsed:', {
@@ -90,7 +94,7 @@ async function main() {
     console.log(`seeded verified nonprofit for ${seed}`);
   }
 
-  const result = await ingestInboundEmail(raw, { authResults });
+  const result = await ingestInboundEmail(raw);
   console.log('dmarc:', verdict, '→ result:', result);
 }
 

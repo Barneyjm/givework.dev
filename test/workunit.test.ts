@@ -1,4 +1,6 @@
-import { mkdir, writeFile } from 'node:fs/promises';
+import { spawn, spawnSync } from 'node:child_process';
+import { chmod, mkdir, mkdtemp, rm, stat, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import type { ExecTask } from '../src/executor.js';
@@ -9,6 +11,7 @@ import {
   extractWorkUnit,
   LEAN4_IMAGE,
   mergeWorkUnitInput,
+  type ProcOpts,
   resolveContainerEngine,
   WorkUnitExecutor,
 } from '../src/workunit.js';
@@ -334,6 +337,387 @@ describe('WorkUnitExecutor', () => {
     expect(run).toContain(CODE.entrypoint);
   });
 
+  // F1c: contributed code runs with no root, no capabilities, no way back.
+  it('drops every privilege: non-root user, no capabilities, no-new-privileges, pids capped', async () => {
+    const calls: string[][] = [];
+    const ex = new WorkUnitExecutor({
+      allowedRepo: REPO,
+      run: async (cmd, args) => {
+        calls.push([cmd, ...args]);
+        return cmd === 'podman' && args[0] === 'run' ? '{"outcome":"progress"}' : '';
+      },
+    });
+    await ex.execute(task({ code: CODE }));
+    const run = calls.find((c) => c[0] === 'podman' && c[1] === 'run') ?? [];
+    expect(run).toContain('--cap-drop=ALL');
+    expect(run).toContain('--security-opt=no-new-privileges');
+    expect(run).toContain('--user=65534:65534'); // nobody — the python image defaults to root
+    expect(run).toContain('--pids-limit=256');
+    expect(run).toContain('--read-only');
+    expect(run.some((a) => /^--user=(0|root)(:|$)/.test(a))).toBe(false);
+    // Flags only, all before the image — nothing here can be read as a command.
+    const image = run.findIndex((a) => a.startsWith('docker.io/library/python@sha256:'));
+    for (const flag of [
+      '--cap-drop=ALL',
+      '--security-opt=no-new-privileges',
+      '--user=65534:65534',
+    ]) {
+      expect(run.indexOf(flag)).toBeLessThan(image);
+    }
+  });
+
+  it('uses the identical privilege flags on docker', async () => {
+    process.env[CONTAINER_ENGINE_ENV] = 'docker';
+    const calls: string[][] = [];
+    const ex = new WorkUnitExecutor({
+      allowedRepo: REPO,
+      run: async (cmd, args) => {
+        calls.push([cmd, ...args]);
+        return cmd === 'docker' && args[0] === 'run' ? '{"outcome":"progress"}' : '';
+      },
+    });
+    await ex.execute(task({ code: CODE }));
+    const run = calls.find((c) => c[0] === 'docker' && c[1] === 'run') ?? [];
+    expect(run).toEqual(
+      expect.arrayContaining([
+        '--cap-drop=ALL',
+        '--security-opt=no-new-privileges',
+        '--user=65534:65534',
+        '--pids-limit=256',
+      ]),
+    );
+  });
+
+  // The sandbox user is not the volunteer's: on Linux it could not open a
+  // 0700 mkdtemp directory or a 0600 file (verified against rootless podman).
+  it('makes the checkout readable to the sandbox user before the container starts', async () => {
+    let modesAtRun: { dir: number; sub: number; file: number; exe: number } | null = null;
+    const ex = new WorkUnitExecutor({
+      allowedRepo: REPO,
+      run: async (cmd, args, opts) => {
+        if (cmd === 'git' && args[0] === 'checkout' && opts?.cwd) {
+          // What a restrictive umask leaves behind.
+          const sub = path.join(opts.cwd, 'pkg');
+          await mkdir(sub, { mode: 0o700 });
+          await writeFile(path.join(sub, 'main.py'), 'print(1)', { mode: 0o600 });
+          await writeFile(path.join(sub, 'tool.sh'), '#!/bin/sh', { mode: 0o700 });
+          await chmod(opts.cwd, 0o700);
+          return '';
+        }
+        if (cmd === 'podman' && args[0] === 'run') {
+          const mount = args.find((a) => a.endsWith(':/work:ro')) ?? '';
+          const dir = mount.slice(0, -':/work:ro'.length);
+          const mode = async (p: string) => (await stat(p)).mode & 0o777;
+          modesAtRun = {
+            dir: await mode(dir),
+            sub: await mode(path.join(dir, 'pkg')),
+            file: await mode(path.join(dir, 'pkg', 'main.py')),
+            exe: await mode(path.join(dir, 'pkg', 'tool.sh')),
+          };
+          return '{"outcome":"progress"}';
+        }
+        return '';
+      },
+    });
+    await ex.execute(task({ code: CODE }));
+    // a+rX: readable and traversable by anyone; never writable by group/other;
+    // executable for others only where it already was for the owner.
+    expect(modesAtRun).toEqual({ dir: 0o755, sub: 0o755, file: 0o644, exe: 0o755 });
+  });
+});
+
+// F1b — CODE_CONTRIB.md principle 2: "Code in an open PR is never executed".
+// A full SHA in the allowlisted repo is not proof of a merge (GitHub serves
+// any commit in the fork network from the base repo's URL), so the runner asks
+// the repo whether the SHA is on its default branch.
+describe('WorkUnitExecutor — merged code only', () => {
+  it('fetches the default branch and requires the pinned SHA to be its ancestor', async () => {
+    const git: string[][] = [];
+    const ex = new WorkUnitExecutor({
+      allowedRepo: REPO,
+      run: async (cmd, args) => {
+        if (cmd === 'git') git.push(args);
+        return cmd === 'podman' && args[0] === 'run' ? '{"outcome":"progress"}' : '';
+      },
+    });
+    await ex.execute(task({ code: CODE }));
+    expect(git).toEqual([
+      ['init', '-q'],
+      ['remote', 'add', 'origin', `https://github.com/${REPO}.git`],
+      ['fetch', '-q', '--depth', '1', 'origin', SHA],
+      ['checkout', '-q', 'FETCH_HEAD'],
+      // The remote's HEAD is its default branch; commits only (no file contents).
+      ['fetch', '-q', '--filter=tree:0', 'origin', 'HEAD'],
+      ['merge-base', '--is-ancestor', SHA, 'FETCH_HEAD'],
+    ]);
+  });
+
+  it('refuses a SHA that is not on the default branch — no container is ever started', async () => {
+    const calls: string[][] = [];
+    const ex = new WorkUnitExecutor({
+      allowedRepo: REPO,
+      run: async (cmd, args) => {
+        calls.push([cmd, ...args]);
+        if (cmd === 'git' && args[0] === 'merge-base') {
+          throw new Error('git exited 1: '); // what --is-ancestor does for "no"
+        }
+        return cmd === 'podman' && args[0] === 'run' ? '{"outcome":"progress"}' : '';
+      },
+    });
+    const refused = ex.execute(task({ code: CODE }));
+    await expect(refused).rejects.toThrow(/not on the default branch/);
+    await expect(refused).rejects.toThrow(new RegExp(SHA));
+    await expect(refused).rejects.toThrow(/merged/);
+    expect(calls.some((c) => c[1] === 'run')).toBe(false);
+  });
+
+  it('falls back to a full fetch of the default branch when git cannot do a partial one', async () => {
+    const git: string[][] = [];
+    const ex = new WorkUnitExecutor({
+      allowedRepo: REPO,
+      run: async (cmd, args) => {
+        if (cmd === 'git') git.push(args);
+        if (cmd === 'git' && args.includes('--filter=tree:0')) {
+          throw new Error("git exited 129: error: unknown option `filter=tree:0'");
+        }
+        return cmd === 'podman' && args[0] === 'run' ? '{"outcome":"progress"}' : '';
+      },
+    });
+    await ex.execute(task({ code: CODE }));
+    expect(git.slice(4)).toEqual([
+      ['fetch', '-q', '--filter=tree:0', 'origin', 'HEAD'],
+      ['fetch', '-q', 'origin', 'HEAD'],
+      ['merge-base', '--is-ancestor', SHA, 'FETCH_HEAD'], // the check itself is never skipped
+    ]);
+  });
+
+  it('refuses when the default branch cannot be fetched (it never falls back to running unchecked)', async () => {
+    const calls: string[][] = [];
+    const ex = new WorkUnitExecutor({
+      allowedRepo: REPO,
+      run: async (cmd, args) => {
+        calls.push([cmd, ...args]);
+        if (cmd === 'git' && args[0] === 'fetch' && args.includes('HEAD')) {
+          throw new Error('git exited 128: fatal: unable to access');
+        }
+        return cmd === 'podman' && args[0] === 'run' ? '{"outcome":"progress"}' : '';
+      },
+    });
+    await expect(ex.execute(task({ code: CODE }))).rejects.toThrow(/unable to access/);
+    expect(calls.some((c) => c[1] === 'run')).toBe(false);
+  });
+});
+
+// The same check against REAL git and a real repository shaped like GitHub's:
+// one default branch, plus a commit that exists in the repo (reachable only
+// from a pull-request ref) and was never merged. `url.<x>.insteadOf` points the
+// executor's https://github.com/<repo>.git at the local bare repo, so the
+// executor's own git commands run unmodified. Only the container is faked.
+const haveGit = spawnSync('git', ['--version'], { stdio: 'ignore' }).status === 0;
+
+describe.skipIf(!haveGit)('WorkUnitExecutor — merged code only (real git, local repo)', () => {
+  const IDENT = {
+    // Hermetic: no user/system git config (signing, hooks, templates) leaks in.
+    GIT_CONFIG_GLOBAL: '/dev/null',
+    GIT_CONFIG_NOSYSTEM: '1',
+    GIT_AUTHOR_NAME: 't',
+    GIT_AUTHOR_EMAIL: 't@example.invalid',
+    GIT_COMMITTER_NAME: 't',
+    GIT_COMMITTER_EMAIL: 't@example.invalid',
+  };
+
+  function exec(cmd: string, args: string[], opts: ProcOpts & { env?: NodeJS.ProcessEnv } = {}) {
+    return new Promise<string>((resolve, reject) => {
+      const child = spawn(cmd, args, {
+        cwd: opts.cwd,
+        env: { ...process.env, ...IDENT, ...opts.env },
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+      let out = '';
+      let err = '';
+      child.stdout.on('data', (d) => {
+        out += d;
+      });
+      child.stderr.on('data', (d) => {
+        err += d;
+      });
+      child.on('error', reject);
+      child.on('close', (code) =>
+        code === 0 ? resolve(out.trim()) : reject(new Error(`${cmd} exited ${code}: ${err}`)),
+      );
+    });
+  }
+
+  async function fixture() {
+    const root = await mkdtemp(path.join(tmpdir(), 'givework-merged-only-'));
+    const src = path.join(root, 'src');
+    const bare = path.join(root, 'remote.git');
+    const g = (args: string[], cwd = src) => exec('git', args, { cwd });
+    await mkdir(src);
+    await g(['init', '-q', '-b', 'main']);
+    await writeFile(path.join(src, 'merged.py'), 'print("merged")\n');
+    await g(['add', '.']);
+    await g(['commit', '-q', '-m', 'merged work']);
+    const merged = await g(['rev-parse', 'HEAD']);
+    await writeFile(path.join(src, 'later.py'), 'print("later")\n');
+    await g(['add', '.']);
+    await g(['commit', '-q', '-m', 'later merged work']);
+    // A pull request: branched from the default branch, never merged.
+    await g(['checkout', '-q', '-b', 'pr', merged]);
+    await writeFile(path.join(src, 'evil.py'), 'print("unreviewed")\n');
+    await g(['add', '.']);
+    await g(['commit', '-q', '-m', 'unreviewed']);
+    const unmerged = await g(['rev-parse', 'HEAD']);
+    await g(['checkout', '-q', 'main']);
+    await exec('git', ['clone', '-q', '--bare', src, bare]);
+    // Like GitHub: the PR commit lives under a non-branch ref, any object may
+    // be fetched by SHA, and partial-clone filters are allowed.
+    await g(['update-ref', 'refs/pull/1/head', unmerged], bare);
+    await g(['branch', '-q', '-D', 'pr'], bare);
+    await g(['config', 'uploadpack.allowAnySHA1InWant', 'true'], bare);
+    await g(['config', 'uploadpack.allowFilter', 'true'], bare);
+    return { root, bare, merged, unmerged };
+  }
+
+  function executorFor(bare: string, containerRuns: string[][]) {
+    const rewrite = {
+      GIT_CONFIG_COUNT: '1',
+      GIT_CONFIG_KEY_0: `url.file://${bare}.insteadOf`,
+      GIT_CONFIG_VALUE_0: `https://github.com/${REPO}.git`,
+    };
+    return new WorkUnitExecutor({
+      allowedRepo: REPO,
+      run: async (cmd, args, opts) => {
+        if (cmd === 'git') return exec('git', args, { ...opts, env: rewrite });
+        if (args[0] === 'run') {
+          containerRuns.push(args);
+          return '{"outcome":"progress"}';
+        }
+        return ''; // the engine probe
+      },
+    });
+  }
+
+  it('runs a commit that is on the default branch', { timeout: 60_000 }, async () => {
+    const fx = await fixture();
+    try {
+      const runs: string[][] = [];
+      const res = await executorFor(fx.bare, runs).execute(
+        task({ code: { repo: REPO, sha: fx.merged, entrypoint: 'merged.py' } }),
+      );
+      expect(res.outcome).toBe('progress');
+      expect(runs).toHaveLength(1);
+    } finally {
+      await rm(fx.root, { recursive: true, force: true });
+    }
+  });
+
+  it('refuses a pull-request commit the repo will happily serve by SHA', {
+    timeout: 60_000,
+  }, async () => {
+    const fx = await fixture();
+    try {
+      const runs: string[][] = [];
+      await expect(
+        executorFor(fx.bare, runs).execute(
+          task({ code: { repo: REPO, sha: fx.unmerged, entrypoint: 'evil.py' } }),
+        ),
+      ).rejects.toThrow(/not on the default branch/);
+      expect(runs).toHaveLength(0); // fetched, inspected, never executed
+    } finally {
+      await rm(fx.root, { recursive: true, force: true });
+    }
+  });
+});
+
+// The real engine, the real pinned image, the production flag set. Skipped
+// unless podman AND the pinned python image are already present (CI never
+// pulls images) — locally this is the check that the hardened sandbox still
+// runs a work unit and that the flags mean what they say inside the container.
+const PYTHON_IMAGE =
+  'docker.io/library/python@sha256:6d43704baacd1bfbe7c295d7f13079d5d8104ed33568873133f8fc69980419df';
+const havePythonImage =
+  spawnSync('podman', ['image', 'exists', PYTHON_IMAGE], { stdio: 'ignore' }).status === 0;
+
+describe.skipIf(!havePythonImage)('python3 canary (real podman, real pinned image)', () => {
+  const PROBE = `
+import json, os, sys
+status = dict(l.split(":\\t", 1) for l in open("/proc/self/status").read().splitlines() if ":\\t" in l)
+def writable(p):
+    try:
+        open(os.path.join(p, "probe"), "w").close(); return True
+    except OSError:
+        return False
+print(json.dumps({
+    "outcome": "progress",
+    "echo": json.load(sys.stdin),
+    "uid": os.getuid(), "gid": os.getgid(),
+    "cap_eff": status["CapEff"], "cap_bnd": status["CapBnd"],
+    "no_new_privs": status["NoNewPrivs"],
+    "tmp_writable": writable("/tmp"), "work_writable": writable("/work"),
+    "root_writable": writable("/"),
+}))
+`;
+
+  function realProc(cmd: string, args: string[], opts: ProcOpts = {}): Promise<string> {
+    return new Promise((resolve, reject) => {
+      const child = spawn(cmd, args, { cwd: opts.cwd, stdio: ['pipe', 'pipe', 'pipe'] });
+      let out = '';
+      let err = '';
+      child.stdout.on('data', (d) => {
+        out += d;
+      });
+      child.stderr.on('data', (d) => {
+        err += d;
+      });
+      child.on('error', reject);
+      child.on('close', (code) =>
+        code === 0
+          ? resolve(out)
+          : reject(new Error(`${cmd} exited ${code}: ${err.slice(0, 300)}`)),
+      );
+      child.stdin.on('error', () => {});
+      if (opts.input !== undefined) child.stdin.write(opts.input);
+      child.stdin.end();
+    });
+  }
+
+  it('runs the work unit as an unprivileged user with no capabilities', {
+    timeout: 120_000,
+  }, async () => {
+    const ex = new WorkUnitExecutor({
+      allowedRepo: REPO,
+      run: async (cmd, args, opts) => {
+        if (cmd === 'git') {
+          if (args[0] === 'checkout' && opts?.cwd) {
+            // As a restrictive umask would leave it.
+            await mkdir(path.join(opts.cwd, 'probe'), { mode: 0o700 });
+            await writeFile(path.join(opts.cwd, 'probe', 'probe.py'), PROBE, { mode: 0o600 });
+          }
+          return '';
+        }
+        return realProc(cmd, args, opts);
+      },
+    });
+    const res = await ex.execute(
+      task({ code: { ...CODE, entrypoint: 'probe/probe.py', input: { n: 7 } } }),
+    );
+    expect(res.result).toMatchObject({
+      echo: { n: 7 }, // stdin still reaches the program
+      uid: 65534,
+      gid: 65534,
+      cap_eff: '0000000000000000',
+      cap_bnd: '0000000000000000',
+      no_new_privs: '1',
+      tmp_writable: true, // scratch space still works for the unprivileged user
+      work_writable: false, // the checkout is read-only
+      root_writable: false,
+    });
+    expect(res.actual_cost_cents).toBe(0);
+  });
+});
+
+describe('WorkUnitExecutor — output handling', () => {
   it('feeds the live target_state cursor into the container, overriding the static input', async () => {
     let seenInput = '';
     const ex = new WorkUnitExecutor({
@@ -644,6 +1028,11 @@ describe('lean4 runtime (the proof-checking rail)', () => {
     // Same sandbox as every other runtime.
     expect(run).toContain('--network=none');
     expect(run?.some((a) => a.endsWith(':/work:ro'))).toBe(true);
+    expect(run).toContain('--cap-drop=ALL');
+    expect(run).toContain('--security-opt=no-new-privileges');
+    // The image's own unprivileged `lean` account (uid 1000): elan's toolchain
+    // lives in its home and does not start under any other uid.
+    expect(run).toContain('--user=1000:1000');
     // Single-file `lean` on the pinned entrypoint, diagnostics captured, exit
     // code carried by the marker (the sh must exit 0 on a red build).
     const shCmd = run?.at(-1) ?? '';

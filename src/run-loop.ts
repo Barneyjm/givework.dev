@@ -540,6 +540,18 @@ export async function runLoop(
       // here on the work (and the real spend behind it) survives any failure —
       // network, 5xx, timeout, process death — as a file that replays on the
       // next iteration or the next `givework run`.
+      // The control plane refuses a state_update that is not a JSON object
+      // (422 bad_state_update) — the working set is merged per key, and a
+      // scalar or array could only ever replace it. A refused submit loses the
+      // whole run, so if the executor produced one of those, drop just that
+      // field here and let the work it came with be recorded.
+      let stateUpdate = exec.state_update;
+      if (stateUpdate != null && (typeof stateUpdate !== 'object' || Array.isArray(stateUpdate))) {
+        console.error(
+          `  ! ${checkout.task_id.slice(0, 8)}: state_update was not a JSON object — submitting without it`,
+        );
+        stateUpdate = undefined;
+      }
       const submitArgs: SubmitArgs = {
         task_id: checkout.task_id,
         result: exec.result,
@@ -550,7 +562,7 @@ export async function runLoop(
         summary,
         artifact_uri: artifactUri,
         artifact: exec.artifact,
-        state_update: exec.state_update,
+        state_update: stateUpdate ?? undefined,
       };
       const spooled = outbox.save(submitArgs);
       let submit: SubmitResult;
