@@ -208,6 +208,71 @@ describe('GitHub OAuth sign-in', () => {
     expect(Number(rows[0].github_id)).toBe(555);
   });
 
+  // F11 (handle reuse): the numeric github_id is the identity. A handle that
+  // another row still holds from before its owner renamed must not 500 the
+  // sign-in of whoever has the handle now.
+  it('a new account that took over a released handle signs in; the stale row gives the handle up', async () => {
+    expect((await signInWithGitHub({ id: 100, login: 'recycled' })).status).toBe(200);
+    // Account 100 renames on GitHub and never signs in here again; account 200
+    // registers the freed handle and signs in.
+    const res = await signInWithGitHub({ id: 200, login: 'recycled' });
+    expect(res.status).toBe(200);
+    const { rows } = await pool.query(
+      `SELECT github_id::int AS github_id, github_handle FROM devs ORDER BY github_id`,
+    );
+    expect(rows).toEqual([
+      { github_id: 100, github_handle: 'gh_100' }, // placeholder: not a valid GitHub handle
+      { github_id: 200, github_handle: 'recycled' },
+    ]);
+    // The old owner gets a real handle back on their next sign-in.
+    expect((await signInWithGitHub({ id: 100, login: 'renamed-away' })).status).toBe(200);
+    const again = await pool.query(`SELECT github_handle FROM devs WHERE github_id = 100`);
+    expect(again.rows[0].github_handle).toBe('renamed-away');
+  });
+
+  it('an existing account that renames INTO a handle another row still holds signs in (case-insensitively)', async () => {
+    await signInWithGitHub({ id: 300, login: 'Old-Owner' });
+    await signInWithGitHub({ id: 400, login: 'someone' });
+    // 300 has renamed away on GitHub; 400 renames to the freed handle.
+    const res = await signInWithGitHub({ id: 400, login: 'old-owner' });
+    expect(res.status).toBe(200);
+    const { rows } = await pool.query(
+      `SELECT github_id::int AS github_id, github_handle FROM devs ORDER BY github_id`,
+    );
+    expect(rows).toEqual([
+      { github_id: 300, github_handle: 'gh_300' },
+      { github_id: 400, github_handle: 'old-owner' },
+    ]);
+  });
+
+  it('never hands a row already tied to one GitHub account to another because the handle matches', async () => {
+    const first = await signInWithGitHub({ id: 500, login: 'valuable' });
+    const firstToken = tokenFromPage(await first.text());
+    await pool.query(`UPDATE devs SET verified = true WHERE github_id = 500`);
+    const second = await signInWithGitHub({ id: 600, login: 'valuable' });
+    const secondToken = tokenFromPage(await second.text());
+    // Two different devs: 600 got a NEW, unverified row — not 500's verified one.
+    const me1 = (await (await req('/devs/me', { headers: bearer(firstToken) })).json()) as any;
+    const me2 = (await (await req('/devs/me', { headers: bearer(secondToken) })).json()) as any;
+    expect(me1.id).not.toBe(me2.id);
+    expect(me1.verified).toBe(true);
+    expect(me2.verified).toBe(false);
+  });
+
+  it('a signed-in account renaming onto an admin-seeded handle keeps its own row (no second adoption)', async () => {
+    await signInWithGitHub({ id: 700, login: 'before' });
+    const seeded = await createDev('after'); // github_id NULL
+    const res = await signInWithGitHub({ id: 700, login: 'after' });
+    expect(res.status).toBe(200);
+    const { rows } = await pool.query(
+      `SELECT id, github_id::int AS github_id, github_handle FROM devs ORDER BY github_id NULLS LAST`,
+    );
+    expect(rows[0]).toMatchObject({ github_id: 700, github_handle: 'after' });
+    expect(rows[1].id).toBe(seeded);
+    expect(rows[1].github_id).toBeNull(); // still unlinked, just moved off the handle
+    expect(rows[1].github_handle).toMatch(/^seeded_[0-9a-f]{16}$/);
+  });
+
   it('returns a configuration error when OAuth env is unset', async () => {
     delete process.env.GITHUB_CLIENT_ID;
     const res = await req('/auth/github/login');
@@ -398,7 +463,104 @@ describe('GitHub OAuth — CLI (loopback) mode', () => {
 
   it('ignores an out-of-range cli port (no cookie set)', async () => {
     const login = await req('/auth/github/login?cli=80'); // privileged port -> rejected
-    expect(login.headers.get('set-cookie') ?? '').not.toContain('gw_cli_port');
+    const cookies = login.headers.get('set-cookie') ?? '';
+    expect(cookies).not.toContain('gw_cli_port=80');
+    // Not just "not set": a login that is not CLI mode CLEARS any leftover.
+    expect(cookies).toMatch(/gw_cli_port=;[^,]*Max-Age=0/);
+  });
+
+  // F8: the loopback redirect must carry the CLI's own nonce, or the CLI has
+  // no way to tell it from a request some other page made to its port.
+  it('login?cli=<port>&nonce=<n> stores the nonce and the callback returns it to the CLI', async () => {
+    const nonce = 'n0nce-ABCDEFGHIJKLMNOPQRSTUVWXYZ_0123456789';
+    const login = await req(`/auth/github/login?cli=49160&nonce=${nonce}`);
+    const cookies = login.headers.get('set-cookie') ?? '';
+    expect(cookies).toContain('gw_cli_port=49160');
+    expect(cookies).toContain(`gw_cli_nonce=${nonce}`);
+    expect(cookies).toMatch(/gw_cli_nonce=[^;]+;[^,]*HttpOnly/);
+
+    const state = new URL(login.headers.get('location')!).searchParams.get('state')!;
+    const restore = stubGitHubFetch({ id: 71, login: 'noncecli' });
+    try {
+      const cb = await req(`/auth/github/callback?code=abc&state=${state}`, {
+        headers: {
+          cookie: `gw_oauth_state=${state}; gw_cli_port=49160; gw_cli_nonce=${nonce}`,
+        },
+      });
+      expect(cb.status).toBe(302);
+      const loc = new URL(cb.headers.get('location')!);
+      expect(loc.origin).toBe('http://127.0.0.1:49160');
+      expect(loc.searchParams.get('nonce')).toBe(nonce);
+      expect(loc.searchParams.get('token')).toBeTruthy();
+      // The redirect carries the bearer token: never cacheable, and the
+      // one-shot cookies are cleared.
+      expect(cb.headers.get('cache-control')).toBe('no-store');
+      const cleared = cb.headers.get('set-cookie') ?? '';
+      expect(cleared).toMatch(/gw_cli_port=;[^,]*Max-Age=0/);
+      expect(cleared).toMatch(/gw_cli_nonce=;[^,]*Max-Age=0/);
+    } finally {
+      restore();
+    }
+  });
+
+  it('a malformed nonce is never echoed into the loopback redirect', async () => {
+    for (const bad of ['short', 'has%20space-aaaaaaaaaaaaaaaaaaaa', `${'a'.repeat(20)}%26x%3D1`]) {
+      const login = await req(`/auth/github/login?cli=49160&nonce=${bad}`);
+      const cookies = login.headers.get('set-cookie') ?? '';
+      expect(cookies).not.toMatch(/gw_cli_nonce=[^;]/); // only ever the clearing form
+    }
+    // …and a hand-planted cookie with a bad value is ignored by the callback.
+    const login = await req('/auth/github/login?cli=49160');
+    const state = new URL(login.headers.get('location')!).searchParams.get('state')!;
+    const restore = stubGitHubFetch({ id: 72, login: 'badnonce' });
+    try {
+      const cb = await req(`/auth/github/callback?code=abc&state=${state}`, {
+        headers: { cookie: `gw_oauth_state=${state}; gw_cli_port=49160; gw_cli_nonce=x&y=1` },
+      });
+      const loc = cb.headers.get('location') ?? '';
+      expect(loc).toMatch(/^http:\/\/127\.0\.0\.1:49160\/callback\?token=[^&]+$/);
+    } finally {
+      restore();
+    }
+  });
+
+  it('an old CLI that sends no nonce still gets its token (tolerated for now)', async () => {
+    const login = await req('/auth/github/login?cli=49160');
+    const state = new URL(login.headers.get('location')!).searchParams.get('state')!;
+    const restore = stubGitHubFetch({ id: 73, login: 'oldcli' });
+    try {
+      const cb = await req(`/auth/github/callback?code=abc&state=${state}`, {
+        headers: { cookie: `gw_oauth_state=${state}; gw_cli_port=49160` },
+      });
+      expect(cb.status).toBe(302);
+      expect(cb.headers.get('location') ?? '').toMatch(
+        /^http:\/\/127\.0\.0\.1:49160\/callback\?token=[^&]+$/,
+      );
+    } finally {
+      restore();
+    }
+  });
+
+  it('a browser login (no ?cli=) clears a cli-port cookie left by an abandoned CLI login', async () => {
+    const login = await req('/auth/github/login', {
+      headers: { cookie: 'gw_cli_port=49160; gw_cli_nonce=leftover-leftover-leftover' },
+    });
+    const cookies = login.headers.get('set-cookie') ?? '';
+    expect(cookies).toMatch(/gw_cli_port=;[^,]*Max-Age=0/);
+    expect(cookies).toMatch(/gw_cli_nonce=;[^,]*Max-Age=0/);
+  });
+
+  it('every callback clears the cli cookies — a failed one too', async () => {
+    const cb = await req('/auth/github/callback?code=abc&state=wrong', {
+      headers: {
+        cookie: 'gw_oauth_state=right; gw_cli_port=49160; gw_cli_nonce=abcdefghijklmnopqrstu',
+      },
+    });
+    expect(cb.status).toBe(401);
+    const cleared = cb.headers.get('set-cookie') ?? '';
+    expect(cleared).toMatch(/gw_cli_port=;[^,]*Max-Age=0/);
+    expect(cleared).toMatch(/gw_cli_nonce=;[^,]*Max-Age=0/);
+    expect(cb.headers.get('cache-control')).toBe('no-store');
   });
 
   it('without a cli cookie, callback still renders the HTML token page', async () => {
@@ -413,6 +575,31 @@ describe('GitHub OAuth — CLI (loopback) mode', () => {
       expect(cb.headers.get('content-type') ?? '').toContain('text/html');
     } finally {
       restore();
+    }
+  });
+
+  // F10: the page that prints the bearer token.
+  it('the token page is no-store and loads no script at all, analytics configured or not', async () => {
+    const prev = process.env.POSTHOG_PROJECT_TOKEN;
+    process.env.POSTHOG_PROJECT_TOKEN = 'phc_test_public_ingest_key';
+    const login = await req('/auth/github/login');
+    const state = new URL(login.headers.get('location')!).searchParams.get('state')!;
+    const restore = stubGitHubFetch({ id: 9, login: 'pageuser' });
+    try {
+      const cb = await req(`/auth/github/callback?code=abc&state=${state}`, {
+        headers: { cookie: `gw_oauth_state=${state}` },
+      });
+      expect(cb.status).toBe(200);
+      expect(cb.headers.get('cache-control')).toBe('no-store');
+      const html = await cb.text();
+      expect(html).toContain('GIVEWORK_TOKEN='); // it IS the token page
+      expect(html).not.toMatch(/<script/i);
+      expect(html).not.toContain('posthog');
+      expect(html).not.toContain('analytics-config');
+    } finally {
+      restore();
+      if (prev === undefined) delete process.env.POSTHOG_PROJECT_TOKEN;
+      else process.env.POSTHOG_PROJECT_TOKEN = prev;
     }
   });
 });

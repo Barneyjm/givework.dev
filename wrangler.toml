@@ -88,6 +88,18 @@ id = "4654b8779705462c84ca7e02440c8da6"
 [observability]
 enabled = true
 
+# Per-IP rate limit on the public problem-submission form (POST /submissions,
+# src/app.ts) — the one unauthenticated route that writes to the database and
+# feeds the admin review queue. Counted at the edge, per Cloudflare location,
+# without a database round trip. `period` may only be 10 or 60 seconds, so this
+# bounds bursts (5 submissions a minute per client IP), not a patient trickle.
+# namespace_id is an arbitrary integer chosen here to identify this limiter
+# within the account — not an infrastructure ID and not a secret.
+[[ratelimits]]
+name = "SUBMISSIONS_RATE_LIMIT"
+namespace_id = "1001"
+simple = { limit = 5, period = 60 }
+
 # The lease-expiry sweep must run on its own: a crashed or stranded runner never
 # calls /release, and without this sweep its task stays invisible to the pool
 # and its reservation blocks the volunteer's budget INDEFINITELY. The Worker's

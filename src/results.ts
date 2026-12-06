@@ -58,9 +58,19 @@ function collectRecords(results: TaskResult[]): Record_[] | null {
   return records.length ? records : null;
 }
 
-/** Escape a CSV field per RFC 4180 (quote when it contains comma/quote/newline). */
+/**
+ * Escape a CSV field per RFC 4180 (quote when it contains comma/quote/newline).
+ *
+ * A text cell that starts with `=`, `+`, `-`, `@`, tab or CR is first prefixed
+ * with a single quote. Spreadsheet programs evaluate such a cell as a FORMULA,
+ * and these cells are written by volunteers' agents and opened by the
+ * organisation that asked for the work — the classic CSV-injection path. The
+ * quote makes the cell literal text. Only strings are touched: a number such
+ * as -5 is typed data, not text, and stays a number.
+ */
 function csvField(v: Primitive): string {
-  const s = v === null || v === undefined ? '' : String(v);
+  let s = v === null || v === undefined ? '' : String(v);
+  if (typeof v === 'string' && /^[=+\-@\t\r]/.test(s)) s = `'${s}`;
   return /[",\n\r]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
 }
 

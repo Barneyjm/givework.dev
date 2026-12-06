@@ -35,6 +35,8 @@ adminIntakeRoutes.post('/intake', async (c) => {
       body: body.body,
       attachments: body.attachments,
       target_id: body.target_id,
+      // An admin entered this request, so the address is as good as the admin's word.
+      sender_verified: true,
     }),
   )(c);
 });

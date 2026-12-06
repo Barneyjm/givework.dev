@@ -3,7 +3,7 @@ import { requireAdmin, signDevToken } from './auth.js';
 import { query } from './db.js';
 import { getFunnel, recordEvent } from './funnel.js';
 import type { SendEmailBinding } from './mailer.js';
-import { OpError } from './operations.js';
+import { MAX_TASK_COST_CENTS, OpError } from './operations.js';
 import { captureFunnelEvent } from './posthog.js';
 import { adminVerify, recordHumanReview } from './verify.js';
 
@@ -246,6 +246,15 @@ adminRoutes.post('/tasks', async (c) => {
       if (body[f] === undefined || body[f] === null) {
         throw new OpError(400, 'bad_input', `Missing field: ${f}`);
       }
+    }
+    // The absolute per-task ceiling holds for admin-created tasks too: a task
+    // above it could never be claimed (checkoutTask refuses it).
+    if (Number(body.max_cost_cents) > MAX_TASK_COST_CENTS) {
+      throw new OpError(
+        400,
+        'bad_input',
+        `max_cost_cents must be at most ${MAX_TASK_COST_CENTS} (the per-task ceiling)`,
+      );
     }
     const { rows } = await query(
       `INSERT INTO tasks (target_id, title, spec, est_cost_cents, max_cost_cents, model, sensitivity)

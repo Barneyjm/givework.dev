@@ -469,21 +469,59 @@ app.get('/contributors/:handle', (c) => {
 // language. No allowlist/DMARC vetting (that gated PII; open math has none), and
 // safe to open because nothing is spent until an admin reviews and publishes the
 // draft. Public-safe response: never expose the proposed tasks, costs, or models.
-// STAGE: add rate-limiting before launch (this triggers a stub decomposition).
+//
+// Rate-limited per client IP by the Workers rate-limiting binding
+// SUBMISSIONS_RATE_LIMIT (wrangler.toml): every accepted submission writes
+// rows, runs a decomposition and lands in the admin's review queue, and the
+// route takes no credential. The limit is applied AFTER input validation, so
+// only requests that would actually reach the database count against it, and
+// it is answered at the edge without waking Postgres. The binding exists only
+// on the deployed Worker; under Node (dev, tests) there is no limit.
+//
+// `from_email` is whatever the visitor typed — nothing confirms it — so the
+// request is recorded as sender-unverified and is never attached to a
+// verified organisation on the strength of it (see receiveIntake).
 const EMAIL_RE = /^[^@\s]+@[^@\s]+\.[^@\s]+$/;
+interface RateLimitBinding {
+  limit(options: { key: string }): Promise<{ success: boolean }>;
+}
 app.post('/submissions', async (c) => {
   const body = await c.req.json().catch(() => ({}));
   return handle(async () => {
     const email = String(body.from_email ?? '').trim();
     const text = String(body.body ?? '').trim();
-    if (!EMAIL_RE.test(email)) {
+    if (!EMAIL_RE.test(email) || email.length > 320) {
       throw new OpError(400, 'bad_input', 'a valid from_email is required');
     }
     if (text.length < 10 || text.length > 10_000) {
       throw new OpError(400, 'bad_input', 'body must be between 10 and 10000 characters');
     }
+    const limiter = (c.env as { SUBMISSIONS_RATE_LIMIT?: RateLimitBinding } | undefined)
+      ?.SUBMISSIONS_RATE_LIMIT;
+    if (limiter) {
+      // CF-Connecting-IP is set by Cloudflare's edge and cannot be supplied by
+      // the client. A limiter outage must not take the form down: fail open.
+      const key = c.req.header('cf-connecting-ip') ?? 'unknown';
+      const verdict = await limiter.limit({ key }).catch((err) => {
+        console.error('submissions rate limiter failed (allowing the request):', err);
+        return { success: true };
+      });
+      if (!verdict.success) {
+        c.header('Retry-After', '60');
+        throw new OpError(
+          429,
+          'rate_limited',
+          'Too many submissions from this address — please wait a minute and try again',
+        );
+      }
+    }
     const subject = body.subject != null ? String(body.subject).slice(0, 200) : undefined;
-    const r = await receiveIntake({ from_email: email, subject, body: text });
+    const r = await receiveIntake({
+      from_email: email,
+      subject,
+      body: text,
+      sender_verified: false,
+    });
     return {
       submission_id: r.intake_id,
       status: 'received',

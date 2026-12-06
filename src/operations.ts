@@ -33,6 +33,58 @@ const CONFLICT = 409;
 const ABSURD_COST_MULTIPLE = 10;
 const MAX_SUMMARY_CHARS = 2000;
 const MAX_STATE_BYTES = 64 * 1024;
+/**
+ * Cap on each free-form JSON field a submit stores verbatim (`result`,
+ * `artifact`, `raw_usage`), serialized. They land on the task / contribution /
+ * ledger rows forever and some are hydrated into later prompts, so an
+ * unbounded one is a storage-exhaustion lever any dev token can pull. Over the
+ * cap a value is CLIPPED with an explicit marker (see boundedJson), never
+ * rejected — the spend behind the submit is real by then.
+ */
+const MAX_SUBMIT_FIELD_BYTES = 64 * 1024;
+/** `artifact_uri` is a link people follow from the record: https only, bounded. */
+const MAX_ARTIFACT_URI_CHARS = 2048;
+/** A state_update may establish at most this many facts per submit… */
+export const MAX_FACTS_PER_SUBMIT = 20;
+/** …each at most this long (the rest of an over-long claim is cut). */
+export const MAX_FACT_CHARS = 500;
+/**
+ * Upper bound on the monthly budget a dev may set for themselves: $10,000.
+ * Far above any real donation (budgets are a few dollars), far below where
+ * integer arithmetic on cents stops being exact. Without a bound the value was
+ * any integer the client cared to send.
+ */
+export const MAX_MONTHLY_BUDGET_CENTS = 1_000_000;
+/**
+ * Absolute ceiling on any single task's hard cap: $1,000. Decomposition lets a
+ * subtask cost up to 2x its parent, so without a ceiling a tower of approved
+ * splits doubles the cap per level without limit. Enforced where tasks are
+ * minted from volunteer input (validateDecomposition), on the admin create
+ * route, and at checkout/listing so a row that predates the ceiling can never
+ * be claimed.
+ */
+export const MAX_TASK_COST_CENTS = 100_000;
+/**
+ * How many levels of approved decomposition a task tree may have. A task
+ * published by a split of a split of ... (this deep) can no longer be split
+ * again; the work has to be done, or reported as a dead end, within its cap.
+ */
+export const MAX_DECOMPOSITION_DEPTH = 5;
+/**
+ * The contrib repo whose merged code work units run (mirrors src/workunit.ts,
+ * which this file must not import — it pulls node:child_process into the
+ * Worker bundle). Public code-provenance links are only built for this repo.
+ */
+const DEFAULT_CONTRIB_REPO = 'Barneyjm/givework-contrib';
+/**
+ * `COALESCE(SUM(expr), 0)::bigint`, made overflow-safe. SUM over BIGINT is NUMERIC,
+ * so the sum itself cannot overflow — the cast back can, and then every public
+ * page that shows the total answers 500. Clamped at Number.MAX_SAFE_INTEGER,
+ * which is also where the driver's BIGINT -> JS number parse stays exact.
+ */
+function safeSumCents(expr: string): string {
+  return `LEAST(COALESCE(SUM(${expr}), 0), ${Number.MAX_SAFE_INTEGER})::bigint`;
+}
 /** Cap on a salvaged-proposal artifact hydrated into a checkout payload. */
 const SALVAGED_ARTIFACT_HYDRATE_MAX_BYTES = 16 * 1024;
 
@@ -485,11 +537,17 @@ async function attemptCheckout(devId: string, taskId: string): Promise<CheckoutR
         onboarding_dev_id: string | null;
         lock_lapsed: boolean;
         decomposition_pending: boolean;
+        reviewed_dev_id: string | null;
       }
     >(
+      // reviewed_dev_id: for a peer-review task (spec.review_of = the proposal
+      // contribution's id), the dev who made the reviewed proposal; NULL for
+      // every other task. Same statement, so no extra round trip on checkout.
       `SELECT id, max_cost_cents, status, sensitivity, onboarding_dev_id,
               (status = 'locked' AND lock_expires_at < now()) AS lock_lapsed,
-              ${pendingDecompositionSql('tasks')} AS decomposition_pending
+              ${pendingDecompositionSql('tasks')} AS decomposition_pending,
+              (SELECT pc.dev_id FROM contributions pc
+                WHERE pc.id = (tasks.spec->>'review_of')::bigint) AS reviewed_dev_id
          FROM tasks WHERE id = $1`,
       [taskId],
     );
@@ -505,6 +563,30 @@ async function attemptCheckout(devId: string, taskId: string): Promise<CheckoutR
         403,
         'not_your_task',
         "This is another contributor's onboarding task and is reserved for them",
+      );
+    }
+    // Nobody reviews their own proposal. The review task is the ONLY gate
+    // between a decomposition proposal and real, claimable subtasks, and it
+    // sits in the same pool the proposer's runner reads — without this the
+    // proposer could claim it and approve their own split. (A second account
+    // still could; what code may RUN is enforced by the runner's merged-only
+    // check, not by this gate.) listOpenTasks hides these from their proposer,
+    // so an honest runner never trips over this.
+    if (task.reviewed_dev_id && task.reviewed_dev_id === devId) {
+      throw new OpError(
+        403,
+        'own_proposal_review',
+        'This task reviews a decomposition you proposed; it has to be reviewed by a different contributor',
+      );
+    }
+    // An absolute ceiling on what one task may reserve (and so book): a task
+    // whose cap is above it predates the ceiling or was mis-created, and is
+    // never claimable. listOpenTasks hides these too.
+    if (Number(task.max_cost_cents) > MAX_TASK_COST_CENTS) {
+      throw new OpError(
+        CONFLICT,
+        'task_cost_over_ceiling',
+        `This task's cost cap exceeds the platform ceiling of ${MAX_TASK_COST_CENTS} cents and cannot be claimed`,
       );
     }
     // Report an already-claimed task as such, rather than letting the budget gate
@@ -714,7 +796,21 @@ const TASK_KINDS = [
   'exploration',
 ];
 const TASK_EFFORTS = ['low', 'medium', 'high'];
-const VERIFY_METHODS = ['auto_rerun', 'proof_checker', 'replication', 'human_review'];
+/**
+ * The verification methods a decomposition PROPOSAL may pick for the subtasks
+ * it mints. `proof_checker` is deliberately absent. On that rail the server
+ * records a pass on the strength of the submitting client's own report (the
+ * Lean check runs on the volunteer's machine; the control plane cannot re-run
+ * it), so it is only sound for tasks the platform itself authored. If a
+ * proposal could select it, one volunteer could mint a "machine-verified"
+ * task and then claim its verdict. A proposal asking for it gets the safe
+ * default (human_review), like any other unusable hint; the methods left here
+ * are all decided server-side (auto_rerun re-computes; replication and
+ * human_review wait for someone else).
+ */
+const PROPOSAL_VERIFY_METHODS = ['auto_rerun', 'replication', 'human_review'];
+/** Cap on one chunk's `code.input` (serialized) — it is copied into the minted task's spec. */
+const CHUNK_INPUT_MAX_BYTES = 16 * 1024;
 
 /** The pinned-program marker that makes a subtask a sandbox CHUNK, not a model call. */
 export interface ChunkCode {
@@ -763,11 +859,23 @@ function normalizeChunkCode(raw: unknown, i: number, bad: (msg: string) => never
   if (entrypoint.split('/').some((seg) => seg === '' || seg === '.' || seg === '..')) {
     bad(`subtask ${i}: code.entrypoint must not contain empty/dot segments`);
   }
+  const hasInput = !!c && 'input' in c;
+  if (hasInput) {
+    let size = Number.POSITIVE_INFINITY;
+    try {
+      size = Buffer.byteLength(JSON.stringify(c.input) ?? 'null');
+    } catch {
+      // not serializable -> treated as oversized below
+    }
+    if (size > CHUNK_INPUT_MAX_BYTES) {
+      bad(`subtask ${i}: code.input must serialize to at most ${CHUNK_INPUT_MAX_BYTES} bytes`);
+    }
+  }
   return {
     repo,
     sha,
     entrypoint,
-    ...(c && 'input' in c ? { input: c.input } : {}),
+    ...(hasInput ? { input: c.input } : {}),
   };
 }
 
@@ -798,11 +906,13 @@ export interface DecompositionValidation {
  * every violation instead of stopping at the first — the errors are preserved
  * for the NEXT agent when an invalid-but-parseable proposal is salvaged as a
  * progress contribution (see submitResult). Strict where money and volume are
- * concerned (integer cents, per-subtask cap <= 2x the parent's, and the
- * differentiated fan-out caps: <= 12 model subtasks, <= 64 sandbox chunks —
- * each class against its own cap); lenient on the hint fields (an unknown
- * kind/effort/verify_via falls back to a safe default rather than losing an
- * otherwise sound plan).
+ * concerned (integer cents, per-subtask cap <= 2x the parent's and never above
+ * the absolute MAX_TASK_COST_CENTS ceiling, and the differentiated fan-out
+ * caps: <= 12 model subtasks, <= 64 sandbox chunks — each class against its
+ * own cap); lenient on the hint fields (an unknown kind/effort/verify_via
+ * falls back to a safe default rather than losing an otherwise sound plan —
+ * and so does a verify_via a proposal is not allowed to choose, see
+ * PROPOSAL_VERIFY_METHODS).
  *
  * The chunk marker is crisp: a subtask is a CHUNK iff it carries `code` in the
  * work-unit shape ({repo, 40-hex sha, entrypoint, input?}) — i.e. it names an
@@ -840,7 +950,10 @@ export function validateDecomposition(
   const bad = (msg: string): never => {
     throw new OpError(BAD_INPUT, 'bad_decomposition', msg);
   };
-  const capCeiling = parentMaxCents * DECOMPOSITION_CAP_MULTIPLE;
+  // 2x the parent's cap, but never above the absolute per-task ceiling — the
+  // doubling would otherwise compound without limit down a tower of splits.
+  const relativeCeiling = parentMaxCents * DECOMPOSITION_CAP_MULTIPLE;
+  const capCeiling = Math.min(relativeCeiling, MAX_TASK_COST_CENTS);
   // Per-subtask: the first broken rule is recorded and validation moves on to
   // the next subtask, so one bad slice doesn't hide the others' problems.
   const subtasks: ProposedSubtask[] = [];
@@ -858,7 +971,9 @@ export function validateDecomposition(
       }
       if (max > capCeiling) {
         bad(
-          `subtask ${i}: max_cost_cents ${max} exceeds ${DECOMPOSITION_CAP_MULTIPLE}x the parent task's cap (${capCeiling})`,
+          relativeCeiling <= MAX_TASK_COST_CENTS
+            ? `subtask ${i}: max_cost_cents ${max} exceeds ${DECOMPOSITION_CAP_MULTIPLE}x the parent task's cap (${capCeiling})`
+            : `subtask ${i}: max_cost_cents ${max} exceeds the platform's per-task ceiling (${capCeiling})`,
         );
       }
       const est = s?.est_cost_cents === undefined ? max : s.est_cost_cents;
@@ -876,7 +991,7 @@ export function validateDecomposition(
             ? 'computational'
             : 'exploration',
         effort: TASK_EFFORTS.includes(s?.effort) ? (s.effort as string) : code ? 'low' : 'medium',
-        verify_via: VERIFY_METHODS.includes(s?.verify_via)
+        verify_via: PROPOSAL_VERIFY_METHODS.includes(s?.verify_via)
           ? (s.verify_via as string)
           : 'human_review',
         est_cost_cents: est as number,
@@ -965,6 +1080,57 @@ function boundedProposal(proposed: unknown): unknown {
   };
 }
 
+/**
+ * Bound one free-form submit field (`result`, `artifact`, `raw_usage`) to
+ * MAX_SUBMIT_FIELD_BYTES serialized. Within the cap the value is stored
+ * exactly as sent; over it, what is stored is an explicit marker with a
+ * prefix of the JSON — the same shape boundedProposal uses, so a reader can
+ * always tell a clipped value from a real one. Never throws and never rejects:
+ * see MAX_SUBMIT_FIELD_BYTES.
+ */
+function boundedJson(value: unknown, label: string): { value: unknown; clipped: boolean } {
+  if (value === undefined || value === null) return { value, clipped: false };
+  let json: string;
+  try {
+    json = JSON.stringify(value) ?? 'null';
+  } catch {
+    return {
+      value: { truncated: true, note: `${label} was not JSON-serializable` },
+      clipped: true,
+    };
+  }
+  if (Buffer.byteLength(json) <= MAX_SUBMIT_FIELD_BYTES) return { value, clipped: false };
+  // Cut on a byte budget (not a character count) so the stored prefix is
+  // bounded whatever the encoding; a multi-byte character split at the cut
+  // decodes to U+FFFD, which is fine for a marker.
+  const prefix = Buffer.from(json, 'utf8').subarray(0, MAX_SUBMIT_FIELD_BYTES).toString('utf8');
+  return {
+    value: {
+      truncated: true,
+      note: `${label} JSON exceeded ${MAX_SUBMIT_FIELD_BYTES} bytes; prefix preserved`,
+      prefix,
+    },
+    clipped: true,
+  };
+}
+
+/** An `artifact_uri` worth storing: an https URL of sane length, else null. */
+function acceptableArtifactUri(raw: unknown): string | null {
+  if (typeof raw !== 'string' || raw.length === 0 || raw.length > MAX_ARTIFACT_URI_CHARS) {
+    return null;
+  }
+  try {
+    return new URL(raw).protocol === 'https:' ? raw : null;
+  } catch {
+    return null;
+  }
+}
+
+/** A plain JSON object — not an array, not null, not a scalar. */
+function isPlainObject(v: unknown): v is Record<string, unknown> {
+  return !!v && typeof v === 'object' && !Array.isArray(v);
+}
+
 /** Reserved keys in a state_update — routed, never stored in the blob. */
 const STATE_FACTS_KEY = 'facts';
 const STATE_RETRACT_KEY = '$retract';
@@ -978,12 +1144,12 @@ const STATE_DROPPED_KEY = '_dropped';
 
 export interface ParsedStateUpdate {
   /**
-   * The merged working set to store on targets.state. `unknown`, not an object
-   * type: a non-object update replaces wholesale, so this really can be a
-   * scalar or an array.
+   * The merged working set to store on targets.state. Typed `unknown` because
+   * when the update is not an object this is the EXISTING state, returned
+   * untouched, and a target seeded with a bare cursor has a scalar there.
    */
   state: unknown;
-  /** Claims to append to target_facts. */
+  /** Claims to append to target_facts (at most MAX_FACTS_PER_SUBMIT, each cut to MAX_FACT_CHARS). */
   facts: string[];
   /** Working-set keys the agent explicitly dropped. */
   retracted: string[];
@@ -1007,14 +1173,20 @@ export interface ParsedStateUpdate {
  *     a side effect of omission. This is what lets an agent clean up after a
  *     dead end without an admin editing the field by hand.
  *
- * A non-object update (scalar, array, null) replaces wholesale, as before —
- * targets seeded with a bare cursor keep working untouched.
+ * A non-object update (scalar, array, null) changes NOTHING. It used to replace
+ * the whole working set — one submit of `state_update: null` wiped everything
+ * every earlier contributor had left there, on any conjecture the submitter
+ * could claim a task on. submitResult now refuses such an update before it
+ * gets here (422 bad_state_update); this is the same rule held a second time.
+ *
+ * Facts are capped per submit (MAX_FACTS_PER_SUBMIT, each cut to
+ * MAX_FACT_CHARS): they are permanent, public, and read by every later agent,
+ * so one submit must not be able to bury the record under thousands of them.
  */
 export function mergeStateUpdate(existing: unknown, update: unknown): ParsedStateUpdate {
-  const isPlain = (v: unknown): v is Record<string, unknown> =>
-    !!v && typeof v === 'object' && !Array.isArray(v);
+  const isPlain = isPlainObject;
   if (!isPlain(update)) {
-    return { state: update, facts: [], retracted: [] };
+    return { state: existing, facts: [], retracted: [] };
   }
 
   // Facts may be given as plain strings or as {claim} objects — an agent
@@ -1023,8 +1195,9 @@ export function mergeStateUpdate(existing: unknown, update: unknown): ParsedStat
   const facts: string[] = [];
   if (Array.isArray(rawFacts)) {
     for (const f of rawFacts) {
+      if (facts.length >= MAX_FACTS_PER_SUBMIT) break;
       const claim = typeof f === 'string' ? f : isPlain(f) ? String(f.claim ?? '') : '';
-      const trimmed = claim.trim();
+      const trimmed = claim.trim().slice(0, MAX_FACT_CHARS).trim();
       if (trimmed) facts.push(trimmed);
     }
   }
@@ -1373,14 +1546,16 @@ async function recordReviewRejection(
 async function publishApprovedDecomposition(
   client: Client,
   contributionId: number,
+  reviewerDevId: string,
 ): Promise<string[]> {
   const { rows } = await client.query<{
     id: number;
     task_id: string;
+    dev_id: string | null;
     artifact: { decomposition?: unknown } | null;
     outcome: string;
   }>(
-    `SELECT id, task_id, artifact, outcome::text AS outcome
+    `SELECT id, task_id, dev_id, artifact, outcome::text AS outcome
        FROM contributions WHERE id = $1
        FOR UPDATE`,
     [contributionId],
@@ -1389,6 +1564,15 @@ async function publishApprovedDecomposition(
   // Only a real decomposition contribution can publish; a dangling or
   // mistyped review_of publishes nothing (and the review is still logged).
   if (prop?.outcome !== 'decomposition') return [];
+  // An approval from the proposer is not a peer review and publishes nothing.
+  // checkoutTask already refuses to hand a review task to the dev whose
+  // proposal it reviews; this is the same rule at the point where subtasks
+  // would actually be minted, so it holds however the review task came to be
+  // locked to them (e.g. a claim made before that gate existed).
+  if (prop.dev_id === reviewerDevId) {
+    console.error(`decomposition ${contributionId}: self-approval ignored — nothing published`);
+    return [];
+  }
 
   const dup = await client.query(`SELECT 1 FROM tasks WHERE decomposed_from = $1 LIMIT 1`, [
     contributionId,
@@ -1419,9 +1603,15 @@ async function publishApprovedDecomposition(
   }
 
   // Depth bookkeeping: children carry the parent's depth + 1, so decomposition
-  // towers are visible in the data. No hard depth cap — per-level peer review
-  // is the damper — but each level's review prompt states the depth.
+  // towers are visible in the data, and each level's review prompt states the
+  // depth. Peer review is the damper; MAX_DECOMPOSITION_DEPTH is the hard stop
+  // (submitResult refuses the proposal first — this is the publish-time
+  // re-check, like the cap re-normalization above).
   const childDepth = parent.rows[0].decomposition_depth + 1;
+  if (childDepth > MAX_DECOMPOSITION_DEPTH) {
+    console.error(`decomposition ${contributionId} exceeds the depth limit — nothing published`);
+    return [];
+  }
   const created: string[] = [];
   for (const st of proposal.subtasks) {
     const ins = await client.query<{ id: string }>(
@@ -1513,6 +1703,13 @@ export interface SubmitResult {
    * instead of failing the submit (see boundedStateUpdate).
    */
   state_truncated?: boolean;
+  /**
+   * Set when a stored free-form field was over its bound and was clipped (or,
+   * for `artifact_uri`, dropped because it was not an https URL of sane
+   * length) instead of failing the submit: any of 'result', 'artifact',
+   * 'raw_usage', 'artifact_uri'. See MAX_SUBMIT_FIELD_BYTES.
+   */
+  fields_clipped?: string[];
   /** The target's public slug (null for unslugged targets) — display/analytics context. */
   target_slug: string | null;
   /** The task's kind ('computational' | 'exploration' | ...) — display/analytics context. */
@@ -1578,13 +1775,40 @@ export async function submitResult(
   // NOT bounded here any more: the update is merged into the existing working
   // set inside the transaction (which needs the current row), so the size cap
   // has to apply to the merged result, not to the fragment on its own.
-  const stateUpdate = opts.stateUpdate;
+  //
+  // Its SHAPE is checked here, before anything is written: the working set is
+  // shared by everyone attacking the conjecture, and an update that is not an
+  // object cannot be merged into it — it could only ever replace it. `null`
+  // is read as "no update" (a model emitting `"state_update": null` means
+  // nothing by it); a scalar or an array is refused.
+  const stateUpdate = opts.stateUpdate ?? undefined;
+  if (stateUpdate !== undefined && !isPlainObject(stateUpdate)) {
+    throw new OpError(
+      422,
+      'bad_state_update',
+      'state_update must be a JSON object of working-set keys (it is merged per key); ' +
+        'omit it to leave the working set unchanged',
+    );
+  }
+  // The free-form fields stored verbatim are bounded — clipped with an
+  // explicit marker, never rejected (see MAX_SUBMIT_FIELD_BYTES). The RAW
+  // `result` is still what the decomposition / review / code hooks below
+  // read; each of those bounds what it stores itself.
+  const storedResult = boundedJson(result, 'result');
+  const storedRawUsage = boundedJson(rawUsage, 'raw_usage');
+  const usage = storedRawUsage.value;
+  const artifactUri = acceptableArtifactUri(opts.artifactUri);
   // A non-terminal contribution returns the task to the pool, so `result` has
   // nowhere to live on the task row. Preserve it as the contribution's inline
   // artifact (unless the agent already supplied one) rather than dropping the
   // computed work on the floor.
-  const artifact =
-    opts.artifact !== undefined ? opts.artifact : terminal ? undefined : (result ?? undefined);
+  const storedArtifact =
+    opts.artifact !== undefined
+      ? boundedJson(opts.artifact, 'artifact')
+      : terminal
+        ? { value: undefined, clipped: false }
+        : { value: storedResult.value ?? undefined, clipped: storedResult.clipped };
+  const artifact = storedArtifact.value;
 
   const settled = await withTransaction<SubmitResult>(async (client) => {
     // The reservation was made in the task's reserved_period (which may be a
@@ -1632,7 +1856,7 @@ export async function submitResult(
                   submitted_at = now()
             WHERE id = $1 AND assigned_dev_id = $2 AND status = 'locked'
             RETURNING ${RETURNING}`,
-          [taskId, devId, actualCostCents, result],
+          [taskId, devId, actualCostCents, storedResult.value],
         )
       : await client.query<SettledRow>(
           `UPDATE tasks
@@ -1682,6 +1906,19 @@ export async function submitResult(
           errors: ['a decomposition-review task cannot itself be decomposed'],
         };
         bookedOutcome = 'progress';
+      } else if (upd.rows[0].decomposition_depth >= MAX_DECOMPOSITION_DEPTH) {
+        // The tree is as deep as it may get. Same handling as every other
+        // rule a proposal can break: salvaged with the reason on the record
+        // (the tokens are spent either way), no review task minted.
+        salvage = {
+          proposed: rawProposal,
+          errors: [
+            `this task is already ${upd.rows[0].decomposition_depth} decomposition level(s) deep ` +
+              `(the limit is ${MAX_DECOMPOSITION_DEPTH}) and cannot be split again — do the work ` +
+              `within its cap, or report a dead end`,
+          ],
+        };
+        bookedOutcome = 'progress';
       } else {
         const checked = validateDecomposition(rawProposal, reserved);
         if (checked.proposal) {
@@ -1725,7 +1962,7 @@ export async function submitResult(
     const usagePayload =
       overageClamped || costClamped
         ? {
-            ...(rawUsage && typeof rawUsage === 'object' ? rawUsage : { rawUsage }),
+            ...(usage && typeof usage === 'object' ? usage : { rawUsage: usage }),
             overage: true,
             reported_cost_cents: actualCostCents,
             reserved_cents: reserved,
@@ -1740,7 +1977,7 @@ export async function submitResult(
                 }
               : {}),
           }
-        : rawUsage;
+        : usage;
 
     await client.query(
       `INSERT INTO ledger (task_id, dev_id, target_id, event_type, delta_cents, raw_usage)
@@ -1798,7 +2035,7 @@ export async function submitResult(
         devId,
         bookedOutcome,
         bookedSummary,
-        opts.artifactUri ?? null,
+        artifactUri,
         contributionArtifact != null ? JSON.stringify(contributionArtifact) : null,
         spendApplied,
         JSON.stringify(usagePayload ?? null),
@@ -1839,7 +2076,7 @@ export async function submitResult(
               // contribution's artifact_uri (the runner's published PR, when
               // the publish succeeded) is labeled in it.
               submittedCode,
-              opts.artifactUri ?? null,
+              artifactUri,
             ),
           ),
           REVIEW_TASK_EST_CENTS,
@@ -1860,7 +2097,7 @@ export async function submitResult(
     if (terminal && Number.isInteger(taskSpec?.review_of)) {
       const reviewedId = taskSpec?.review_of as number;
       if (reviewApproves(result)) {
-        publishedTaskIds = await publishApprovedDecomposition(client, reviewedId);
+        publishedTaskIds = await publishApprovedDecomposition(client, reviewedId, devId);
       } else {
         // The verdict must reach the PROPOSING task's next agent, not just the
         // review task's log — see recordReviewRejection.
@@ -1916,6 +2153,17 @@ export async function submitResult(
       client,
     );
 
+    // Which stored fields were over their bound (see fields_clipped). The
+    // inline artifact only counts when it is what was actually stored — a
+    // proposal or a salvage stores its own (separately bounded) artifact.
+    const clipped: string[] = [];
+    if (terminal && storedResult.clipped) clipped.push('result');
+    if (storedArtifact.clipped && !proposal && !salvage) {
+      clipped.push(opts.artifact !== undefined ? 'artifact' : 'result');
+    }
+    if (storedRawUsage.clipped) clipped.push('raw_usage');
+    if (opts.artifactUri != null && artifactUri === null) clipped.push('artifact_uri');
+
     return {
       task_id: taskId,
       status: terminal ? ('submitted' as const) : ('open' as const),
@@ -1929,6 +2177,7 @@ export async function submitResult(
       ...(publishedTaskIds !== undefined ? { published_task_ids: publishedTaskIds } : {}),
       ...(costClamped ? { cost_clamped: true } : {}),
       ...(stateTruncated ? { state_truncated: true } : {}),
+      ...(clipped.length > 0 ? { fields_clipped: clipped } : {}),
       target_slug: upd.rows[0].target_slug,
       task_kind: upd.rows[0].kind,
     };
@@ -2267,6 +2516,13 @@ export async function setOwnBudget(devId: string, budgetCents: number): Promise<
   if (!Number.isInteger(budgetCents) || budgetCents < 0) {
     throw new OpError(BAD_INPUT, 'bad_input', 'budget_cents must be a non-negative integer');
   }
+  if (budgetCents > MAX_MONTHLY_BUDGET_CENTS) {
+    throw new OpError(
+      BAD_INPUT,
+      'bad_input',
+      `budget_cents must be at most ${MAX_MONTHLY_BUDGET_CENTS} ($${MAX_MONTHLY_BUDGET_CENTS / 100} a month)`,
+    );
+  }
   // Refusing to set a cap below what is already committed used to fall out of the
   // dev_budgets CHECK, which we caught as a constraint violation. That CHECK is
   // gone (an overage may legitimately push spent past budget — see migration
@@ -2436,8 +2692,9 @@ export async function getDevStats(devId: string): Promise<DevStats> {
     last_contribution_at: string | null;
   }>(
     `SELECT
-        COALESCE(SUM(l.delta_cents + t.max_cost_cents)
-                 FILTER (WHERE l.event_type = 'submit'), 0)::bigint AS total_donated_cents,
+        LEAST(COALESCE(SUM(l.delta_cents::numeric + t.max_cost_cents)
+                       FILTER (WHERE l.event_type = 'submit'), 0),
+              ${Number.MAX_SAFE_INTEGER})::bigint AS total_donated_cents,
         COUNT(DISTINCT l.task_id) FILTER (WHERE l.event_type = 'submit') AS tasks_completed,
         COUNT(DISTINCT l.task_id) FILTER (WHERE l.event_type = 'accept') AS tasks_accepted,
         COUNT(DISTINCT l.target_id)
@@ -2450,7 +2707,7 @@ export async function getDevStats(devId: string): Promise<DevStats> {
   );
   const monthsP = query<{ month: string; donated_cents: number; tasks: number }>(
     `SELECT to_char(date_trunc('month', l.created_at), 'YYYY-MM') AS month,
-            COALESCE(SUM(l.delta_cents + t.max_cost_cents), 0)::bigint AS donated_cents,
+            ${safeSumCents('l.delta_cents::numeric + t.max_cost_cents')} AS donated_cents,
             COUNT(DISTINCT l.task_id) AS tasks
        FROM ledger l LEFT JOIN tasks t ON t.id = l.task_id
       WHERE l.dev_id = $1 AND l.event_type = 'submit'
@@ -2521,12 +2778,22 @@ export async function listOpenTasks(filter: OpenTaskFilter = {}): Promise<TaskRo
     conditions.push(`target_id IN (SELECT id FROM targets WHERE slug = $${params.length})`);
   }
   // Another dev's onboarding task is never claimable, so never listed either.
+  // Nor is the review of a proposal the lister made themselves: checkoutTask
+  // refuses it (own_proposal_review), and the run loop treats an unexpected
+  // checkout refusal as fatal, so it must not be offered to that dev at all.
   if (filter.devId !== undefined) {
     params.push(filter.devId);
     conditions.push(`(onboarding_dev_id IS NULL OR onboarding_dev_id = $${params.length}::uuid)`);
+    conditions.push(
+      `NOT EXISTS (SELECT 1 FROM contributions pc
+                    WHERE pc.id = (tasks.spec->>'review_of')::bigint
+                      AND pc.dev_id = $${params.length}::uuid)`,
+    );
   } else {
     conditions.push(`onboarding_dev_id IS NULL`);
   }
+  // A task above the absolute cost ceiling is never claimable (see checkoutTask).
+  conditions.push(`max_cost_cents <= ${MAX_TASK_COST_CENTS}`);
 
   // Validate + clamp limit: an unchecked NaN/negative would be a SQL error (500).
   let limit = filter.limit ?? 10;
@@ -2540,8 +2807,15 @@ export async function listOpenTasks(filter: OpenTaskFilter = {}): Promise<TaskRo
   const limitParam = `$${params.length}`;
 
   const { rows } = await query<TaskRow>(
-    `SELECT id, target_id, title, spec, est_cost_cents, max_cost_cents,
-            model, sensitivity, status, created_at
+    // The listing is how a runner CHOOSES a task; the payload of non-public
+    // work is delivered by checkoutTask, which is the gate that protects it
+    // (budget reservation, lock, ledger row). So an internal/sensitive task is
+    // listed without its spec — a verified dev could otherwise read every such
+    // prompt in bulk without ever claiming, or leaving a trace of, any of them.
+    // Public specs are unchanged. No client reads `spec` from this listing.
+    `SELECT id, target_id, title,
+            CASE WHEN sensitivity = 'public' THEN spec END AS spec,
+            est_cost_cents, max_cost_cents, model, sensitivity, status, created_at
        FROM tasks
       WHERE ${conditions.join(' AND ')}
       ORDER BY created_at ASC
@@ -2766,7 +3040,7 @@ export async function getTargetProgress(slug: string): Promise<TargetProgress | 
         (SELECT count(*)::int FROM tasks WHERE target_id = $1 AND status = 'accepted') AS tasks_resolved,
         (SELECT count(*)::int FROM contributions WHERE target_id = $1) AS contributions,
         (SELECT count(DISTINCT dev_id)::int FROM contributions WHERE target_id = $1) AS contributors,
-        (SELECT COALESCE(SUM(cost_cents), 0)::bigint FROM contributions WHERE target_id = $1) AS compute_cents,
+        (SELECT ${safeSumCents('cost_cents')} FROM contributions WHERE target_id = $1) AS compute_cents,
         (SELECT max(created_at) FROM contributions WHERE target_id = $1) AS last_activity_at`,
     [t.id],
   );
@@ -2952,12 +3226,31 @@ async function contributionPage(
     verdict: r.verdict,
     verified_via: r.verified_via,
     contributor: r.contributor,
-    code:
-      r.code_repo && r.code_sha && r.code_entrypoint
-        ? { repo: r.code_repo, sha: r.code_sha, entrypoint: r.code_entrypoint }
-        : null,
+    code: publicCodeProvenance(r.code_repo, r.code_sha, r.code_entrypoint),
     created_at: new Date(r.created_at).toISOString(),
   }));
+}
+
+/**
+ * The code-provenance triple the public feed may show, or null. The values
+ * come out of `raw_usage`, which the submitting CLIENT wrote, and the page
+ * turns them into a link (https://github.com/<repo>/blob/<sha>/<entrypoint>) —
+ * so they are only passed on when that link can point nowhere but a pinned
+ * file in the contrib repo: the repo must be the allowlisted one, the sha a
+ * full 40-hex commit, and the entrypoint a plain repo-relative path.
+ */
+export function publicCodeProvenance(
+  repo: string | null,
+  sha: string | null,
+  entrypoint: string | null,
+): { repo: string; sha: string; entrypoint: string } | null {
+  if (!repo || !sha || !entrypoint) return null;
+  const allowedRepo = process.env.GIVEWORK_CONTRIB_REPO ?? DEFAULT_CONTRIB_REPO;
+  if (repo !== allowedRepo) return null;
+  if (!/^[0-9a-f]{40}$/.test(sha)) return null;
+  if (entrypoint.length > 300 || !/^[\w.-]+(\/[\w.-]+)*$/.test(entrypoint)) return null;
+  if (entrypoint.split('/').some((seg) => seg === '.' || seg === '..')) return null;
+  return { repo, sha, entrypoint };
 }
 
 /**
@@ -3071,6 +3364,12 @@ export async function getTargetTaskTree(
        LEFT JOIN contributions p ON p.id = t.decomposed_from
        LEFT JOIN devs d ON d.id = p.dev_id
       WHERE t.target_id = $1
+        -- The same two exclusions deriveNextSteps and listAvailableTasks apply,
+        -- for the same reason: this is an UNAUTHENTICATED page, so a per-dev
+        -- onboarding task or a non-public task on a public conjecture must not
+        -- have its title published here.
+        AND t.onboarding_dev_id IS NULL
+        AND t.sensitivity = 'public'
       -- title breaks the tie: subtasks from one split are inserted in a single
       -- transaction and therefore share created_at exactly, so without it the
       -- sibling order is unspecified and the tree can reshuffle between loads.
@@ -3207,7 +3506,7 @@ export async function getLeaderboard(): Promise<Leaderboard> {
             (SELECT count(*)::int FROM tasks t WHERE t.target_id = tg.id) AS tasks_total,
             (SELECT count(*)::int FROM contributions c WHERE c.target_id = tg.id) AS contributions,
             (SELECT count(DISTINCT c.dev_id)::int FROM contributions c WHERE c.target_id = tg.id) AS contributors,
-            (SELECT COALESCE(SUM(c.cost_cents), 0)::bigint FROM contributions c WHERE c.target_id = tg.id) AS compute_cents
+            (SELECT ${safeSumCents('c.cost_cents')} FROM contributions c WHERE c.target_id = tg.id) AS compute_cents
        FROM targets tg
       WHERE tg.slug IS NOT NULL AND tg.kind::text = ANY($1::text[])
       ORDER BY compute_cents DESC, tg.name ASC`,
@@ -3216,7 +3515,7 @@ export async function getLeaderboard(): Promise<Leaderboard> {
   const contributorsP = query<LeaderboardContributor>(
     `SELECT d.github_handle,
             count(DISTINCT c.task_id)::int AS tasks,
-            COALESCE(SUM(c.cost_cents), 0)::bigint AS donated_cents
+            ${safeSumCents('c.cost_cents')} AS donated_cents
        FROM contributions c
        JOIN devs d ON d.id = c.dev_id
        JOIN targets t ON t.id = c.target_id
@@ -3247,7 +3546,7 @@ export async function getLeaderboard(): Promise<Leaderboard> {
         (SELECT count(DISTINCT c.dev_id)::int
            FROM contributions c JOIN targets t ON t.id = c.target_id
           WHERE t.slug IS NOT NULL AND t.kind::text = ANY($1::text[])) AS contributors,
-        (SELECT COALESCE(SUM(c.cost_cents), 0)::bigint
+        (SELECT ${safeSumCents('c.cost_cents')}
            FROM contributions c JOIN targets t ON t.id = c.target_id
           WHERE t.slug IS NOT NULL AND t.kind::text = ANY($1::text[])) AS compute_cents`,
     [PUBLIC_TARGET_KINDS],
@@ -3319,7 +3618,7 @@ export async function getContributorProfile(handle: string): Promise<Contributor
     }>(
       `SELECT count(DISTINCT c.target_id)::int AS conjectures,
               count(*)::int AS contributions,
-              COALESCE(SUM(c.cost_cents), 0)::bigint AS compute_cents,
+              ${safeSumCents('c.cost_cents')} AS compute_cents,
               min(c.created_at) AS first_at, max(c.created_at) AS last_at
          FROM contributions c
          JOIN targets tg ON tg.id = c.target_id

@@ -1002,10 +1002,15 @@ export async function admin(args: string[]): Promise<void> {
       }
       console.log(`${rows.length} task${rows.length === 1 ? '' : 's'} awaiting accept:`);
       for (const t of rows) {
+        // Titles and results are written by volunteers' agents (a decomposition
+        // proposal names its own subtasks); printable() keeps them from driving
+        // the admin's terminal.
         const preview = typeof t.result === 'string' ? t.result : JSON.stringify(t.result);
-        console.log(`  ${t.id}  @${t.dev ?? '?'}  ${t.actual_cost_cents ?? '?'}¢`);
-        console.log(`    ${t.title}`);
-        console.log(`    → ${String(preview ?? '').slice(0, 160)}`);
+        console.log(
+          `  ${printable(t.id)}  @${printable(t.dev ?? '?')}  ${printable(t.actual_cost_cents ?? '?')}¢`,
+        );
+        console.log(`    ${printable(t.title)}`);
+        console.log(`    → ${printable(String(preview ?? '').slice(0, 160))}`);
       }
       console.log('\nAccept with:  givework admin accept <taskId>');
       return;
@@ -1081,6 +1086,24 @@ export async function admin(args: string[]): Promise<void> {
 }
 
 /**
+ * Make a string from the control plane safe to print in a terminal: every
+ * control character becomes a visible `?` — C0 (which includes ESC, the start
+ * of every ANSI/OSC sequence, plus CR, BS, BEL, newline and tab), DEL, C1
+ * (U+0080–U+009F, where 8-bit CSI/OSC live) and the Unicode line/paragraph
+ * separators and bidi overrides. Text an admin reads here is often written by
+ * someone else — a volunteer's agent, a stranger using the public form — and
+ * printed raw it could move the cursor, rewrite lines already on screen, set
+ * the window title, or (on some terminals) do more. One line in, one line out.
+ */
+export function printable(value: unknown): string {
+  return String(value).replace(
+    // biome-ignore lint/suspicious/noControlCharactersInRegex: matching control characters is the point
+    /[\u0000-\u001f\u007f-\u009f\u2028\u2029\u202a-\u202e\u2066-\u2069]/g,
+    '?',
+  );
+}
+
+/**
  * Run the decomposer locally (a real model via DECOMPOSER=cli|local) against the
  * platform's stub-drafted intake, posting the better drafts back. This is how the
  * "admin reviewer runs on Ollama locally" — the Worker drafts with the stub on
@@ -1128,7 +1151,9 @@ async function adminDecompose(args: string[]): Promise<void> {
       });
       if (triagedBy !== 'local') {
         skip.add(r.id);
-        console.log(`  · ${r.id}  model unavailable (fell back to stub) — skipping this run`);
+        console.log(
+          `  · ${printable(r.id)}  model unavailable (fell back to stub) — skipping this run`,
+        );
         continue;
       }
       await apiRequest(base, {
@@ -1137,8 +1162,9 @@ async function adminDecompose(args: string[]): Promise<void> {
         token,
         body: { proposed: tasks, triaged_by: triagedBy },
       });
+      // The subject / address come from whoever filled in the public form.
       console.log(
-        `  ✓ ${r.id}  ${tasks.length} task${tasks.length === 1 ? '' : 's'}  (${full.subject ?? full.from_email})`,
+        `  ✓ ${printable(r.id)}  ${tasks.length} task${tasks.length === 1 ? '' : 's'}  (${printable(full.subject ?? full.from_email)})`,
       );
       done++;
     }

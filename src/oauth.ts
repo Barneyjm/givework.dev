@@ -1,10 +1,10 @@
 import { Hono } from 'hono';
 import { deleteCookie, getCookie, setCookie } from 'hono/cookie';
 import { signDevToken } from './auth.js';
-import { withTransaction } from './db.js';
+import { type Client, withTransaction } from './db.js';
 import { recordEvent } from './funnel.js';
 import { OpError } from './operations.js';
-import { captureFunnelEvent, hashDevId } from './posthog.js';
+import { captureFunnelEvent } from './posthog.js';
 
 // Self-serve developer sign-in via GitHub OAuth (web flow). Two public routes:
 //   GET /auth/github/login    -> redirect to GitHub's consent screen
@@ -20,6 +20,7 @@ type Env = { Variables: Record<string, never> };
 
 const STATE_COOKIE = 'gw_oauth_state';
 const CLI_PORT_COOKIE = 'gw_cli_port';
+const CLI_NONCE_COOKIE = 'gw_cli_nonce';
 const GH_AUTHORIZE = 'https://github.com/login/oauth/authorize';
 
 /** Parse a `?cli=<port>` value into a safe loopback port, or null. */
@@ -28,6 +29,17 @@ function parseCliPort(raw: string | undefined): number | null {
   const port = Number(raw);
   // Unprivileged, ephemeral range only — the CLI listens on a random high port.
   return port >= 1024 && port <= 65535 ? port : null;
+}
+/**
+ * Parse a `?nonce=<value>` from `givework login` into a safe value, or null.
+ * The CLI makes it up, we hand it back on the loopback redirect, and the CLI
+ * refuses any callback that does not carry it — that is what stops some other
+ * page in the browser from delivering a token of ITS choosing to the CLI's
+ * listening port. URL-safe characters only, bounded, so echoing it into the
+ * redirect can never smuggle anything else into that URL.
+ */
+function parseCliNonce(raw: string | undefined): string | null {
+  return raw && /^[A-Za-z0-9_-]{16,128}$/.test(raw) ? raw : null;
 }
 const GH_TOKEN = 'https://github.com/login/oauth/access_token';
 const GH_API = 'https://api.github.com';
@@ -163,6 +175,20 @@ export async function fetchGitHubUser(accessToken: string): Promise<GitHubUser> 
  *   3. insert — first time we've seen this account. ON CONFLICT (github_id) makes
  *      a concurrent first-login race resolve to an update instead of a 23505.
  *
+ * The numeric github_id is the identity; a handle is only a label, and GitHub
+ * gives a released one to whoever claims it next. So another row can still be
+ * holding the handle this sign-in arrives with — an account that has since
+ * renamed and not signed in here again. That used to violate
+ * UNIQUE(github_handle) and fail the sign-in with a 500. The stale row is now
+ * moved off the handle first (see releaseHandle); it gets its real one back
+ * the next time its owner signs in (step 1).
+ *
+ * Step 2 is kept as it is: seeding a dev by handle before their first sign-in
+ * (POST /admin/devs) and letting that sign-in claim the row is the intended
+ * flow. It still applies only to a row with NO github_id — a row already tied
+ * to a GitHub account is never handed to a different one because a handle
+ * matches.
+ *
  * Returns the dev id plus whether this call actually created the row — the top of
  * the signup funnel, which we can only observe here (`xmax = 0` distinguishes a
  * real insert from an ON CONFLICT update).
@@ -175,12 +201,25 @@ export async function upsertDev(
     // `verified = verified OR $autoVerify` only ever promotes — a re-login of a
     // now-eligible account verifies it, and an already-verified dev is never
     // downgraded.
+    const known = await client.query(`SELECT 1 FROM devs WHERE github_id = $1 FOR UPDATE`, [
+      user.id,
+    ]);
+    if ((known.rowCount ?? 0) > 0) {
+      // This account already has its row, so any OTHER row holding the handle
+      // is not this person — GitHub-linked or admin-seeded alike.
+      await releaseHandle(client, user, true);
+    }
     const byId = await client.query<{ id: string }>(
       `UPDATE devs SET github_handle = $1, email = COALESCE(email, $2), verified = verified OR $4
         WHERE github_id = $3 RETURNING id`,
       [user.login, user.email, user.id, autoVerify],
     );
     if (byId.rows[0]) return { id: byId.rows[0].id, created: false };
+
+    // First sign-in for this account: a row tied to a DIFFERENT GitHub account
+    // is stale and gives the handle up; an unlinked (admin-seeded) row is left
+    // alone, because step 2 below is about to adopt it.
+    await releaseHandle(client, user, false);
 
     const byHandle = await client.query<{ id: string }>(
       `UPDATE devs SET github_id = $1, email = COALESCE(email, $2), verified = verified OR $4
@@ -208,6 +247,35 @@ export async function upsertDev(
   return result;
 }
 
+/**
+ * Move every OTHER dev row off `user.login` so this sign-in can take it.
+ *
+ * Rows tied to a different GitHub account always give it up: GitHub handles
+ * are unique at any moment, so that account no longer has it. With
+ * `includeUnlinked`, rows with no github_id (admin-seeded) give it up too —
+ * used only when the signing-in account already has a row of its own.
+ *
+ * The placeholder contains an underscore, which a real GitHub handle cannot,
+ * so it can never collide with one; it is unique per row (the github_id, or a
+ * slice of the row's own id). Matching is case-insensitive, as GitHub's is.
+ */
+async function releaseHandle(
+  client: Client,
+  user: GitHubUser,
+  includeUnlinked: boolean,
+): Promise<void> {
+  await client.query(
+    `UPDATE devs
+        SET github_handle = CASE WHEN github_id IS NOT NULL
+                                 THEN 'gh_' || github_id::text
+                                 ELSE 'seeded_' || left(replace(id::text, '-', ''), 16) END
+      WHERE lower(github_handle) = lower($1)
+        AND github_id IS DISTINCT FROM $2
+        AND (github_id IS NOT NULL OR $3::boolean)`,
+    [user.login, user.id, includeUnlinked],
+  );
+}
+
 export const oauthRoutes = new Hono<Env>();
 
 oauthRoutes.get('/github/login', (c) => {
@@ -229,14 +297,28 @@ oauthRoutes.get('/github/login', (c) => {
   // port (validated) so the callback redirects the token back to the local CLI
   // instead of rendering the browser setup page.
   const cliPort = parseCliPort(c.req.query('cli'));
+  const cliNonce = parseCliNonce(c.req.query('nonce'));
+  const cliCookie = {
+    httpOnly: true,
+    secure: isSecure,
+    sameSite: 'Lax',
+    path: '/',
+    maxAge: 600,
+  } as const;
   if (cliPort) {
-    setCookie(c, CLI_PORT_COOKIE, String(cliPort), {
-      httpOnly: true,
-      secure: isSecure,
-      sameSite: 'Lax',
-      path: '/',
-      maxAge: 600,
-    });
+    setCookie(c, CLI_PORT_COOKIE, String(cliPort), cliCookie);
+    // The CLI's nonce rides along and comes back on the loopback redirect. A
+    // CLI too old to send one still works (no nonce to return) — that
+    // tolerance goes away once those versions are out of circulation.
+    if (cliNonce) setCookie(c, CLI_NONCE_COOKIE, cliNonce, cliCookie);
+    else deleteCookie(c, CLI_NONCE_COOKIE, { path: '/' });
+  } else {
+    // A browser sign-in must never inherit CLI mode from an earlier
+    // `givework login` that was started and abandoned: the leftover cookie
+    // would send THIS sign-in's token to a loopback port that whatever is
+    // listening there now gets to read.
+    deleteCookie(c, CLI_PORT_COOKIE, { path: '/' });
+    deleteCookie(c, CLI_NONCE_COOKIE, { path: '/' });
   }
   const url = new URL(GH_AUTHORIZE);
   url.searchParams.set('client_id', cfg.clientId);
@@ -247,14 +329,21 @@ oauthRoutes.get('/github/login', (c) => {
 });
 
 oauthRoutes.get('/github/callback', async (c) => {
+  // One-shot cookies: read, then cleared on EVERY callback — success, error,
+  // or misconfiguration alike (so before anything below can throw).
+  const cookieState = getCookie(c, STATE_COOKIE);
+  const cliPort = parseCliPort(getCookie(c, CLI_PORT_COOKIE));
+  const cliNonce = parseCliNonce(getCookie(c, CLI_NONCE_COOKIE));
+  deleteCookie(c, STATE_COOKIE, { path: '/' });
+  deleteCookie(c, CLI_PORT_COOKIE, { path: '/' });
+  deleteCookie(c, CLI_NONCE_COOKIE, { path: '/' });
+  // Every response from here either carries the bearer token (the setup page,
+  // the loopback redirect) or is specific to this sign-in: never cacheable.
+  c.header('Cache-Control', 'no-store');
   try {
     const cfg = config(c.req.url);
     const code = c.req.query('code');
     const state = c.req.query('state');
-    const cookieState = getCookie(c, STATE_COOKIE);
-    const cliPort = parseCliPort(getCookie(c, CLI_PORT_COOKIE));
-    deleteCookie(c, STATE_COOKIE, { path: '/' });
-    deleteCookie(c, CLI_PORT_COOKIE, { path: '/' });
 
     if (!code) throw new OpError(400, 'missing_code', 'Missing authorization code');
     if (!state || !cookieState || state !== cookieState) {
@@ -281,17 +370,18 @@ oauthRoutes.get('/github/callback', async (c) => {
     // The URL is built ONLY from the validated integer port + a fixed 127.0.0.1
     // host — never a caller-supplied URL — so this can't be an open redirect.
     if (cliPort) {
+      // The nonce (validated to URL-safe characters) goes back with the token
+      // so the CLI can tell this redirect from a request some other page made
+      // to its port. Absent only for a CLI that predates the nonce.
+      const nonce = cliNonce ? `&nonce=${cliNonce}` : '';
       return c.redirect(
-        `http://127.0.0.1:${cliPort}/callback?token=${encodeURIComponent(token)}`,
+        `http://127.0.0.1:${cliPort}/callback?token=${encodeURIComponent(token)}${nonce}`,
         302,
       );
     }
 
     const apiOrigin = new URL(c.req.url).origin;
-    // The browser identify() uses the same truncated SHA-256 of the dev id as
-    // every server-side and CLI capture, so all three surfaces resolve to one
-    // PostHog person without the raw dev id ever leaving our infrastructure.
-    return c.html(tokenPage(user.login, token, apiOrigin, await hashDevId(devId)));
+    return c.html(tokenPage(user.login, token, apiOrigin));
   } catch (err) {
     // Render the HTML error page for ALL failures (a raw JSON 500 from the global
     // handler is a poor browser experience). OpErrors carry a safe, specific
@@ -347,27 +437,19 @@ function footer(): string {
 }
 
 /** Success page: shows the dev token and copy-paste runner setup, wrapped in the
- * site chrome with clear navigation back into Givework. */
-function tokenPage(handle: string, token: string, apiOrigin: string, hashedDevId: string): string {
-  const phToken = process.env.POSTHOG_PROJECT_TOKEN ?? '';
-  // identify() gets the HASHED dev id (see the callback route) — the same
-  // distinct id the server-side mirror uses — and never the GitHub email.
-  const phScript = phToken
-    ? `<script src="${escapeHtml(apiOrigin)}/analytics-config.js"></script>
-<script src="${escapeHtml(apiOrigin)}/posthog-init.js"></script>
-<script>
-(function () {
-  if (!window.posthog) return;
-  posthog.identify(${JSON.stringify(hashedDevId)});
-})();
-</script>`
-    : '';
+ * site chrome with clear navigation back into Givework.
+ *
+ * This page prints the bearer token, so it loads NO script at all — not ours,
+ * not analytics. Any script running here can read the token out of the DOM,
+ * and the analytics loader pulls its code from a third party at view time.
+ * (The sign-in itself is still counted: the callback route mirrors
+ * dev_created server-side.) It is also served `Cache-Control: no-store`. */
+function tokenPage(handle: string, token: string, apiOrigin: string): string {
   return `<!doctype html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Givework — agent connected</title>
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' fill='%23161310'/%3E%3Ccircle cx='9' cy='10' r='6' fill='%23E1342B'/%3E%3Crect x='17' y='4' width='12' height='12' fill='%2321449C'/%3E%3Cpolygon points='6,28 16,16 26,28' fill='%23F3C20A'/%3E%3C/svg%3E">
 <style>${CHROME_CSS}</style></head><body>
-${phScript}
 ${header()}
 <main>
 <h1>Welcome, @${escapeHtml(handle)} 👋</h1>
