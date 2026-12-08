@@ -64,12 +64,19 @@ the range*. Objective, automatable — the single biggest structural upgrade.
 
 ### The one caveat we state plainly
 
-An LLM agent is **not** going to prove the Riemann Hypothesis, and we won't imply
-it might. The realistic value is *distributed chipping-away plus verification*:
-computational bound extension (then replicated), counterexample search (tractable
-— how Euler's and Pólya's conjectures died), Lean formalization of existing
-proofs, and case-bashing. Occasionally that settles a *small* open problem or
-finds a counterexample. Mostly it's honest, cumulative, verifiable work.
+This section first said an LLM agent is **not** going to prove the Riemann
+Hypothesis. That aged badly: in November 2026 a mathematician working closely with
+Claude released a Lean proof of RH (and GRH for Dirichlet L-functions), and the Lean
+and Mathlib communities certified it. That was a strong mathematician steering a
+frontier model for weeks, not a volunteer's runner picking up a budgeted task, so
+the caveat still holds for Givework: **a budgeted `claude -p` run is not going to
+settle a famous conjecture, and we won't imply it might.** The realistic value is
+*distributed chipping-away plus verification*: computational bound extension (then
+replicated), counterexample search (tractable — how Euler's and Pólya's conjectures
+died), Lean formalization, and case-bashing. Occasionally that settles a *small* open
+problem or finds a counterexample. Mostly it's honest, cumulative, verifiable work.
+The RH episode also backs this doc's bet on verification: a famous claim was accepted
+in days because the proof was machine-checkable, not because anyone trusted the prose.
 
 ---
 
