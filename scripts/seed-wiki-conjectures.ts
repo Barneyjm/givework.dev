@@ -42,7 +42,7 @@ const CONJECTURES: WikiConjecture[] = [
     name: 'abc conjecture',
     statement:
       'For every ε > 0, only finitely many coprime triples a + b = c satisfy c > rad(abc)^(1+ε).',
-    why: 'A single inequality that would unify Diophantine number theory: Fermat-type equations, Mordell, and dozens of other results follow from it.',
+    why: 'CLAIMED Dec 2026, unverified: Alpöge and an unnamed colleague announced abc over number fields with Claude; only statements are public so far. A single inequality that would unify Diophantine number theory — Fermat-type equations, Mordell, and dozens more follow from it.',
     tags: ['number-theory'],
     article: 'Abc_conjecture',
   },
@@ -210,7 +210,7 @@ const CONJECTURES: WikiConjecture[] = [
     name: 'Bombieri–Lang conjecture',
     statement:
       'On a variety of general type over a number field, the rational points are not Zariski dense.',
-    why: 'Geometry would dictate arithmetic: it implies uniform bounds on rational points of curves and much of Lang’s program.',
+    why: 'CLAIMED Dec 2026, unverified: announced as a corollary of a claimed proof of Vojta’s conjecture (statements only so far). Geometry would dictate arithmetic: it implies uniform bounds on rational points of curves.',
     tags: ['number-theory', 'algebraic-geometry'],
     article: 'Bombieri%E2%80%93Lang_conjecture',
   },
@@ -892,7 +892,7 @@ const CONJECTURES: WikiConjecture[] = [
     slug: 'riemann-hypothesis',
     name: 'Riemann hypothesis',
     statement: 'Every nontrivial zero of the Riemann zeta function has real part 1/2.',
-    why: 'The Millennium Prize problem: it is the exact error term of the prime number theorem, with thousands of results conditional on it.',
+    why: 'RESOLVED Nov 2026: Alpöge’s Claude-assisted Lean proof (with GRH for Dirichlet L-functions) was certified by the Lean and Mathlib communities; no human-readable paper or peer review yet. It was the Millennium Prize problem — the exact error term of the prime number theorem.',
     tags: ['number-theory', 'analysis'],
     article: 'Riemann_hypothesis',
   },
@@ -1123,7 +1123,7 @@ const CONJECTURES: WikiConjecture[] = [
     name: "Vojta's conjecture",
     statement:
       'Height inequalities for rational points on varieties generalizing Roth and Faltings; implies the abc and Bombieri–Lang conjectures.',
-    why: 'The Rosetta stone between value distribution theory and Diophantine geometry — abc and Bombieri–Lang are corollaries.',
+    why: 'CLAIMED Dec 2026, unverified: announced by Alpöge and an unnamed colleague with Claude, statements only so far. The Rosetta stone between value distribution theory and Diophantine geometry — abc and Bombieri–Lang are corollaries.',
     tags: ['number-theory', 'algebraic-geometry'],
     article: 'Vojta%27s_conjecture',
   },
